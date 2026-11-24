@@ -1,0 +1,57 @@
+#!/usr/bin/env python3
+"""Gera src-tauri/resources/gamedata.json.gz a partir dos JSON de dados da wiki
+(https://taskbarhero.wiki/data/*.json), mantendo o mesmo schema mas só com os
+campos e idiomas (en-US, pt-BR) que o app usa.
+
+Uso: python3 scripts/build_gamedata.py <pasta_com_os_json_da_wiki>
+A pasta deve conter: items.json, items_detail.json, gear_types.json,
+heroes.json, passive_skills.json, rune_tree.json
+"""
+import gzip, json, os, sys
+
+LANGS = ("en-US", "pt-BR")
+
+
+def i18n(d):
+    if not isinstance(d, dict):
+        return d
+    return {k: v for k, v in d.items() if k in LANGS}
+
+
+def main(src):
+    load = lambda n: json.load(open(os.path.join(src, n), encoding="utf-8"))
+    items = [
+        {"id": i["id"], "name": i18n(i.get("name")), "grade": i.get("grade"),
+         "type": i.get("type"), "gear": i.get("gear"), "level": i.get("level"),
+         "icon": i.get("icon"), "affix": i.get("affix")}
+        for i in load("items.json") if i.get("type") == "GEAR"
+    ]
+    gear_ids = {str(i["id"]) for i in items}
+    details = {k: {"stats": v.get("stats"), "uniqueMod": v.get("uniqueMod")}
+               for k, v in load("items_detail.json").items() if k in gear_ids}
+    heroes = []
+    for h in load("heroes.json"):
+        heroes.append({k: (i18n(v) if k.endswith("_i18n") else v) for k, v in h.items()
+                       if k in ("HeroKey", "HeroNameKey_i18n", "ClassType", "MainWeaponGearType",
+                                "SubWeaponGearType", "AttackDamage", "AttackSpeed", "CastSpeed",
+                                "CriticalChance", "CriticalDamage", "MaxHp", "Armor",
+                                "CooldownReduction", "MovementSpeed", "attribute_keys", "IsAvailable")})
+    passives = [{"PassiveSkillKey": p["PassiveSkillKey"], "STATTYPE": p.get("STATTYPE"),
+                 "MODTYPE": p.get("MODTYPE"), "Value": p.get("Value"),
+                 "SkillNameKey_i18n": i18n(p.get("SkillNameKey_i18n"))}
+                for p in load("passive_skills.json")]
+    rt = load("rune_tree.json")
+    runes = {"nodes": [{"key": n["key"], "stat": n.get("stat"), "name": i18n(n.get("name")),
+                        "levels": [{"level": l["level"], "value": l.get("value")} for l in n.get("levels") or []]}
+                       for n in rt["nodes"]]}
+    out = {"items": items, "items_detail": details, "gear_types": load("gear_types.json"),
+           "heroes": heroes, "passive_skills": passives, "rune_tree": runes}
+    dst = os.path.join(os.path.dirname(__file__), "..", "src-tauri", "resources", "gamedata.json.gz")
+    raw = json.dumps(out, ensure_ascii=False, separators=(",", ":")).encode()
+    with gzip.open(dst, "wb", compresslevel=9) as f:
+        f.write(raw)
+    print(f"{len(items)} itens, {len(heroes)} heróis -> {dst} ({os.path.getsize(dst)//1024} KiB, {len(raw)//1024} KiB raw)")
+
+
+if __name__ == "__main__":
+    main(sys.argv[1] if len(sys.argv) > 1 else ".")

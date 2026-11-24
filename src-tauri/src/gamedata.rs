@@ -1,0 +1,275 @@
+//! Catálogo do jogo: itens, heróis, passivas e runas.
+//!
+//! O formato é o mesmo dos arquivos `/data/*.json` da taskbarhero.wiki.
+//! Um snapshot reduzido vem embutido no executável, e o app também pode
+//! baixar a versão mais recente da wiki ("Atualizar dados do jogo").
+
+use rusqlite::{params, Connection};
+use serde_json::{Map, Value};
+use std::collections::HashMap;
+use std::io::Read;
+
+use crate::db;
+
+const SNAPSHOT: &[u8] = include_bytes!("../resources/gamedata.json.gz");
+pub const WIKI_BASE: &str = "https://taskbarhero.wiki/data";
+
+pub const GRADES: &[&str] = &[
+    "COMMON", "UNCOMMON", "RARE", "LEGENDARY", "IMMORTAL", "ARCANA", "BEYOND", "CELESTIAL", "DIVINE", "COSMIC",
+];
+
+pub fn grade_rank(g: &str) -> i64 {
+    GRADES.iter().position(|x| x.eq_ignore_ascii_case(g)).unwrap_or(0) as i64
+}
+
+/// Tipos de equipamento aceitos em cada um dos 10 slots do herói.
+/// Slots 0 e 1 dependem do herói (arma principal e secundária).
+pub const FIXED_SLOTS: [Option<&str>; 10] = [
+    None,
+    None,
+    Some("HELMET"),
+    Some("ARMOR"),
+    Some("GLOVES"),
+    Some("BOOTS"),
+    Some("AMULET"),
+    Some("EARING"),
+    Some("RING"),
+    Some("BRACER"),
+];
+
+pub struct RawGameData {
+    pub items: Vec<Value>,
+    pub items_detail: Map<String, Value>,
+    pub gear_types: Vec<Value>,
+    pub heroes: Vec<Value>,
+    pub passive_skills: Vec<Value>,
+    pub rune_tree: Value,
+}
+
+fn as_vec(v: Value) -> Vec<Value> {
+    match v {
+        Value::Array(a) => a,
+        _ => vec![],
+    }
+}
+
+impl RawGameData {
+    pub fn snapshot() -> Result<RawGameData, String> {
+        let mut s = String::new();
+        flate2::read::GzDecoder::new(SNAPSHOT).read_to_string(&mut s).map_err(|e| e.to_string())?;
+        let mut v: Value = serde_json::from_str(&s).map_err(|e| e.to_string())?;
+        Ok(RawGameData {
+            items: as_vec(v["items"].take()),
+            items_detail: v["items_detail"].take().as_object().cloned().unwrap_or_default(),
+            gear_types: as_vec(v["gear_types"].take()),
+            heroes: as_vec(v["heroes"].take()),
+            passive_skills: as_vec(v["passive_skills"].take()),
+            rune_tree: v["rune_tree"].take(),
+        })
+    }
+
+    pub async fn download() -> Result<RawGameData, String> {
+        let client = reqwest::Client::builder()
+            .user_agent("tbh-inventory-desktop")
+            .build()
+            .map_err(|e| e.to_string())?;
+        async fn get(client: &reqwest::Client, name: &str) -> Result<Value, String> {
+            let url = format!("{WIKI_BASE}/{name}.json");
+            let resp = client.get(&url).send().await.map_err(|e| format!("{url}: {e}"))?;
+            if !resp.status().is_success() {
+                return Err(format!("{url}: HTTP {}", resp.status()));
+            }
+            resp.json::<Value>().await.map_err(|e| format!("{url}: {e}"))
+        }
+        Ok(RawGameData {
+            items: as_vec(get(&client, "items").await?),
+            items_detail: get(&client, "items_detail").await?.as_object().cloned().unwrap_or_default(),
+            gear_types: as_vec(get(&client, "gear_types").await?),
+            heroes: as_vec(get(&client, "heroes").await?),
+            passive_skills: as_vec(get(&client, "passive_skills").await?),
+            rune_tree: get(&client, "rune_tree").await?,
+        })
+    }
+}
+
+fn s(v: &Value, k: &str) -> Option<String> {
+    match v.get(k) {
+        Some(Value::String(x)) if !x.is_empty() && x != "NONE" => Some(x.clone()),
+        _ => None,
+    }
+}
+
+fn n(v: &Value, k: &str) -> f64 {
+    v.get(k).and_then(|x| x.as_f64()).unwrap_or(0.0)
+}
+
+fn name(v: Option<&Value>, lang: &str) -> String {
+    v.and_then(|x| x.get(lang).or_else(|| x.get("en-US")))
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_string()
+}
+
+/// Grava o catálogo no banco (substitui o anterior). Retorna nº de itens.
+pub fn ingest(conn: &mut Connection, raw: &RawGameData, source: &str) -> rusqlite::Result<usize> {
+    let tx = conn.transaction()?;
+    tx.execute_batch(
+        "DELETE FROM g_items; DELETE FROM g_item_mods; DELETE FROM g_heroes; DELETE FROM g_passives; DELETE FROM g_runes;",
+    )?;
+
+    let gear_types: HashMap<String, &Value> =
+        raw.gear_types.iter().filter_map(|g| Some((s(g, "GearType")?, g))).collect();
+
+    let mut count = 0;
+    {
+        let mut ins_item = tx.prepare(
+            "INSERT INTO g_items(id, name_en, name_pt, grade, grade_rank, gear, level, icon, affix, unique_mod)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        )?;
+        let mut ins_mod =
+            tx.prepare("INSERT INTO g_item_mods(item_id, src, stat, mod, raw) VALUES (?1, ?2, ?3, ?4, ?5)")?;
+
+        for it in &raw.items {
+            if it.get("type").and_then(|t| t.as_str()) != Some("GEAR") {
+                continue;
+            }
+            let Some(id) = it.get("id").and_then(|x| x.as_i64()) else { continue };
+            let gear = s(it, "gear").unwrap_or_default();
+            let grade = s(it, "grade").unwrap_or_else(|| "COMMON".into());
+            let detail = raw.items_detail.get(&id.to_string());
+            let stats = detail.and_then(|d| d.get("stats"));
+            let unique = detail.and_then(|d| s(d, "uniqueMod"));
+            ins_item.execute(params![
+                id,
+                name(it.get("name"), "en-US"),
+                name(it.get("name"), "pt-BR"),
+                grade,
+                grade_rank(&grade),
+                gear,
+                n(it, "level") as i64,
+                s(it, "icon"),
+                s(it, "affix"),
+                unique,
+            ])?;
+            count += 1;
+
+            let Some(stats) = stats else { continue };
+            if let Some(gt) = gear_types.get(&gear) {
+                for i in [1, 2] {
+                    if let Some(stat) = s(gt, &format!("BaseStat{i}_STATTYPE")) {
+                        let m = s(gt, &format!("BaseStat{i}_MODTYPE")).unwrap_or_else(|| "FLAT".into());
+                        ins_mod.execute(params![id, "base", stat, m, n(stats, &format!("BaseStat{i}_Value"))])?;
+                    }
+                }
+            }
+            for i in [1, 2, 3] {
+                if let Some(stat) = s(stats, &format!("InherentStat{i}_STATTYPE")) {
+                    let m = s(stats, &format!("InherentStat{i}_MODTYPE")).unwrap_or_else(|| "FLAT".into());
+                    ins_mod.execute(params![id, "inherent", stat, m, n(stats, &format!("InherentStat{i}_Value"))])?;
+                }
+            }
+        }
+
+        let mut ins_hero = tx.prepare(
+            "INSERT INTO g_heroes(hero_key, class, name_en, name_pt, main_gear, sub_gear, base_json, attribute_keys)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        )?;
+        for h in &raw.heroes {
+            let Some(key) = h.get("HeroKey").and_then(|x| x.as_i64()) else { continue };
+            let mut base = Map::new();
+            for st in [
+                "AttackDamage", "AttackSpeed", "CriticalChance", "CriticalDamage", "MaxHp", "Armor",
+                "MovementSpeed", "CooldownReduction", "CastSpeed",
+            ] {
+                base.insert(st.into(), Value::from(n(h, st)));
+            }
+            let attrs = h.get("attribute_keys").cloned().unwrap_or(Value::Array(vec![]));
+            ins_hero.execute(params![
+                key,
+                s(h, "ClassType").unwrap_or_default(),
+                name(h.get("HeroNameKey_i18n"), "en-US"),
+                name(h.get("HeroNameKey_i18n"), "pt-BR"),
+                s(h, "MainWeaponGearType").unwrap_or_default(),
+                s(h, "SubWeaponGearType").unwrap_or_default(),
+                Value::Object(base).to_string(),
+                attrs.to_string(),
+            ])?;
+        }
+
+        let mut ins_passive = tx.prepare(
+            "INSERT OR REPLACE INTO g_passives(key, stat, mod, value, name_en, name_pt) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        )?;
+        for p in &raw.passive_skills {
+            let Some(key) = p.get("PassiveSkillKey").and_then(|x| x.as_i64()) else { continue };
+            ins_passive.execute(params![
+                key,
+                s(p, "STATTYPE"),
+                s(p, "MODTYPE"),
+                n(p, "Value"),
+                name(p.get("SkillNameKey_i18n"), "en-US"),
+                name(p.get("SkillNameKey_i18n"), "pt-BR"),
+            ])?;
+        }
+
+        let mut ins_rune = tx.prepare(
+            "INSERT OR REPLACE INTO g_runes(key, stat, name_en, name_pt, levels_json) VALUES (?1, ?2, ?3, ?4, ?5)",
+        )?;
+        for r in raw.rune_tree.get("nodes").and_then(|x| x.as_array()).map(|a| a.as_slice()).unwrap_or(&[]) {
+            let Some(key) = r.get("key").and_then(|x| x.as_i64()) else { continue };
+            let levels: Vec<Value> = r
+                .get("levels")
+                .and_then(|x| x.as_array())
+                .map(|a| {
+                    a.iter()
+                        .map(|l| serde_json::json!({"level": n(l, "level"), "value": n(l, "value")}))
+                        .collect()
+                })
+                .unwrap_or_default();
+            ins_rune.execute(params![
+                key,
+                s(r, "stat"),
+                name(r.get("name"), "en-US"),
+                name(r.get("name"), "pt-BR"),
+                Value::Array(levels).to_string(),
+            ])?;
+        }
+    }
+    db::set_meta(&tx, "game_data_source", source)?;
+    db::set_meta(&tx, "game_data_items", &count.to_string())?;
+    tx.commit()?;
+    Ok(count)
+}
+
+/// Garante que o catálogo existe (na primeira execução usa o snapshot).
+pub fn ensure_loaded(conn: &mut Connection) -> Result<(), String> {
+    if db::get_meta(conn, "game_data_source").is_some() {
+        return Ok(());
+    }
+    let raw = RawGameData::snapshot()?;
+    ingest(conn, &raw, "snapshot embutido").map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snapshot_ingests() {
+        let mut conn = db::open_in_memory().unwrap();
+        ensure_loaded(&mut conn).unwrap();
+        let items: i64 = conn.query_row("SELECT COUNT(*) FROM g_items", [], |r| r.get(0)).unwrap();
+        assert!(items > 5000, "items = {items}");
+        let heroes: i64 = conn.query_row("SELECT COUNT(*) FROM g_heroes", [], |r| r.get(0)).unwrap();
+        assert_eq!(heroes, 6);
+        // Limitless Bow (316141): base AttackDamage 712 + inherent CriticalChance 26
+        let base: f64 = conn
+            .query_row(
+                "SELECT raw FROM g_item_mods WHERE item_id = 316141 AND src='base' AND stat='AttackDamage'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(base, 712.0);
+    }
+}

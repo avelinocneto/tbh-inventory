@@ -1,0 +1,930 @@
+//! Regras de negócio: importação, consultas, otimização e análise.
+//! Tudo aqui recebe `&Connection`, então pode ser testado sem o Tauri.
+
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+
+use crate::gamedata::{FIXED_SLOTS, GRADES};
+use crate::optimizer::{self, Goal, ItemCand, OptOptions, OptStats};
+use crate::save::{self, ParsedSave};
+use crate::stats::{self, format_mod, stat_type_name, Mod, ModKind, StatSet, Summary};
+
+pub type Res<T> = Result<T, String>;
+
+fn e<E: std::fmt::Display>(err: E) -> String {
+    err.to_string()
+}
+
+// ---------------------------------------------------------------------------
+// Tipos expostos ao frontend
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportInfo {
+    pub file: String,
+    pub imported_at: String,
+    pub items: i64,
+    pub heroes: i64,
+    pub unknown_items: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppStatus {
+    pub game_data_source: String,
+    pub game_items: i64,
+    pub last_import: Option<ImportInfo>,
+    pub default_save_path: Option<String>,
+    pub default_save_exists: bool,
+    pub db_path: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModView {
+    pub src: String,
+    pub stat: String,
+    pub kind: ModKind,
+    pub raw: f64,
+    pub display: String,
+    pub tier: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ItemView {
+    pub uid: String,
+    pub item_key: i64,
+    pub known: bool,
+    pub name_en: String,
+    pub name_pt: String,
+    pub grade: String,
+    pub grade_rank: i64,
+    pub gear: String,
+    pub level: i64,
+    pub icon: Option<String>,
+    pub unique_mod: Option<String>,
+    pub location: String,
+    pub hero_key: Option<i64>,
+    pub slot: Option<i64>,
+    pub locked: bool,
+    pub note: String,
+    pub mods: Vec<ModView>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HeroView {
+    pub hero_key: i64,
+    pub class: String,
+    pub name_en: String,
+    pub name_pt: String,
+    pub main_gear: String,
+    pub sub_gear: String,
+    pub unlocked: bool,
+    pub equipped: Vec<Option<String>>,
+    pub summary: Summary,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OptimizeRequest {
+    pub hero_key: i64,
+    pub goal: Goal,
+    #[serde(default)]
+    pub include_other_heroes: bool,
+    #[serde(default)]
+    pub include_trading: bool,
+    #[serde(default)]
+    pub top_n: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PickView {
+    pub slot: usize,
+    pub gear: Option<String>,
+    pub uid: Option<String>,
+    pub item_key: Option<i64>,
+    pub name_en: Option<String>,
+    pub name_pt: Option<String>,
+    pub grade: Option<String>,
+    pub level: Option<i64>,
+    pub icon: Option<String>,
+    pub changed: bool,
+    /// Herói que está usando este item hoje, se for outro
+    pub taken_from_hero: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BuildView {
+    pub picks: Vec<PickView>,
+    pub summary: Summary,
+    pub value: f64,
+    pub meets: bool,
+    pub delta_pct: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OptimizeResponse {
+    pub hero_key: i64,
+    pub current: BuildView,
+    pub builds: Vec<BuildView>,
+    pub stats: OptStats,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ItemAdvice {
+    pub uid: String,
+    pub slot: Option<usize>,
+    pub swap_delta_pct: Option<f64>,
+    pub dominated_by: usize,
+    pub usable_heroes: usize,
+    pub verdict: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SavedBuild {
+    pub id: i64,
+    pub name: String,
+    pub hero_key: i64,
+    pub objective: String,
+    pub score: f64,
+    pub build: BuildView,
+    pub created_at: String,
+}
+
+// ---------------------------------------------------------------------------
+// Importação do save
+// ---------------------------------------------------------------------------
+
+pub fn import_save_file(conn: &mut Connection, path: &Path, password: Option<&str>) -> Res<ImportInfo> {
+    let bytes = std::fs::read(path).map_err(|err| format!("Não foi possível ler {}: {err}", path.display()))?;
+    let parsed = save::load(&bytes, password.filter(|p| !p.trim().is_empty()).unwrap_or(save::DEFAULT_PASSWORD))?;
+    let file = path.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default();
+    import_parsed(conn, &parsed, &file)
+}
+
+pub fn import_parsed(conn: &mut Connection, save: &ParsedSave, file: &str) -> Res<ImportInfo> {
+    let mut equipped: HashMap<&str, (i64, usize)> = HashMap::new();
+    for h in &save.heroes {
+        for (slot, uid) in h.equipped.iter().enumerate() {
+            if let Some(uid) = uid {
+                equipped.entry(uid.as_str()).or_insert((h.hero_key, slot));
+            }
+        }
+    }
+    let stash: HashSet<&str> = save.stash.iter().map(|s| s.as_str()).collect();
+    let inventory: HashSet<&str> = save.inventory.iter().map(|s| s.as_str()).collect();
+    let trading: HashSet<&str> = save.trading.iter().map(|s| s.as_str()).collect();
+
+    let tx = conn.transaction().map_err(e)?;
+    tx.execute_batch(
+        "DELETE FROM inv_items; DELETE FROM inv_enchants; DELETE FROM acc_heroes; DELETE FROM acc_attributes; DELETE FROM acc_runes;",
+    )
+    .map_err(e)?;
+    let known: HashSet<i64> = {
+        let mut st = tx.prepare("SELECT id FROM g_items").map_err(e)?;
+        let rows = st.query_map([], |r| r.get(0)).map_err(e)?;
+        rows.filter_map(Result::ok).collect()
+    };
+    let mut unknown = 0i64;
+    let mut gear_items = 0i64;
+    {
+        let mut ins = tx
+            .prepare("INSERT OR REPLACE INTO inv_items(uid, item_key, location, hero_key, slot) VALUES (?1, ?2, ?3, ?4, ?5)")
+            .map_err(e)?;
+        let mut ins_e = tx
+            .prepare("INSERT INTO inv_enchants(uid, ord, stat, mod, raw, tier) VALUES (?1, ?2, ?3, ?4, ?5, ?6)")
+            .map_err(e)?;
+        for it in &save.items {
+            if !known.contains(&it.item_key) {
+                // Materiais, caixas ou equipamentos novos que o catálogo ainda
+                // não conhece (resolve com "Atualizar dados do jogo").
+                unknown += 1;
+                continue;
+            }
+            gear_items += 1;
+            let u = it.uid.as_str();
+            let (loc, hero, slot) = if let Some((h, s)) = equipped.get(u) {
+                ("equipped", Some(*h), Some(*s as i64))
+            } else if stash.contains(u) {
+                ("stash", None, None)
+            } else if inventory.contains(u) {
+                ("inventory", None, None)
+            } else if trading.contains(u) {
+                ("trading", None, None)
+            } else {
+                ("other", None, None)
+            };
+            ins.execute(params![it.uid, it.item_key, loc, hero, slot]).map_err(e)?;
+            for (ord, en) in it.enchants.iter().enumerate() {
+                let Some(stat) = stat_type_name(en.stat_type) else { continue };
+                ins_e
+                    .execute(params![it.uid, ord as i64, stat, ModKind::from_int(en.mod_type).as_str(), en.value, en.tier])
+                    .map_err(e)?;
+            }
+        }
+        let mut ins_h =
+            tx.prepare("INSERT OR REPLACE INTO acc_heroes(hero_key, unlocked, equipped_json) VALUES (?1, ?2, ?3)").map_err(e)?;
+        for h in &save.heroes {
+            ins_h
+                .execute(params![h.hero_key, h.unlocked, serde_json::to_string(&h.equipped).map_err(e)?])
+                .map_err(e)?;
+        }
+        let mut ins_a = tx.prepare("INSERT OR REPLACE INTO acc_attributes(key, level) VALUES (?1, ?2)").map_err(e)?;
+        for (k, l) in &save.attributes {
+            ins_a.execute(params![k, l]).map_err(e)?;
+        }
+        let mut ins_r = tx.prepare("INSERT OR REPLACE INTO acc_runes(key, level) VALUES (?1, ?2)").map_err(e)?;
+        for (k, l) in &save.runes {
+            ins_r.execute(params![k, l]).map_err(e)?;
+        }
+    }
+    tx.execute(
+        "INSERT INTO imports(file, items, heroes, unknown_items) VALUES (?1, ?2, ?3, ?4)",
+        params![file, gear_items, save.heroes.len() as i64, unknown],
+    )
+    .map_err(e)?;
+    tx.commit().map_err(e)?;
+    last_import(conn)?.ok_or_else(|| "importação não registrada".into())
+}
+
+fn last_import(conn: &Connection) -> Res<Option<ImportInfo>> {
+    conn.query_row(
+        "SELECT file, imported_at, items, heroes, unknown_items FROM imports ORDER BY id DESC LIMIT 1",
+        [],
+        |r| {
+            Ok(ImportInfo {
+                file: r.get(0)?,
+                imported_at: r.get(1)?,
+                items: r.get(2)?,
+                heroes: r.get(3)?,
+                unknown_items: r.get(4)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(e)
+}
+
+pub fn status(conn: &Connection, db_path: &str) -> Res<AppStatus> {
+    let save_path = save::default_save_path();
+    Ok(AppStatus {
+        game_data_source: crate::db::get_meta(conn, "game_data_source").unwrap_or_default(),
+        game_items: conn.query_row("SELECT COUNT(*) FROM g_items", [], |r| r.get(0)).map_err(e)?,
+        last_import: last_import(conn)?,
+        default_save_exists: save_path.as_ref().map(|p| p.exists()).unwrap_or(false),
+        default_save_path: save_path.map(|p| p.to_string_lossy().to_string()),
+        db_path: db_path.to_string(),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Leitura de itens e heróis
+// ---------------------------------------------------------------------------
+
+struct ItemData {
+    view: ItemView,
+    mods: Vec<Mod>,
+}
+
+fn load_items(conn: &Connection) -> Res<Vec<ItemData>> {
+    let mut game_mods: HashMap<i64, Vec<(String, String, String, f64)>> = HashMap::new();
+    {
+        let mut st = conn
+            .prepare("SELECT item_id, src, stat, mod, raw FROM g_item_mods WHERE item_id IN (SELECT item_key FROM inv_items)")
+            .map_err(e)?;
+        let rows = st
+            .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
+            .map_err(e)?;
+        for row in rows {
+            let (id, src, stat, m, raw) = row.map_err(e)?;
+            game_mods.entry(id).or_default().push((src, stat, m, raw));
+        }
+    }
+    let mut enchants: HashMap<String, Vec<(String, String, f64, i64)>> = HashMap::new();
+    {
+        let mut st = conn.prepare("SELECT uid, stat, mod, raw, tier FROM inv_enchants ORDER BY uid, ord").map_err(e)?;
+        let rows = st
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
+            .map_err(e)?;
+        for row in rows {
+            let (uid, stat, m, raw, tier) = row.map_err(e)?;
+            enchants.entry(uid).or_default().push((stat, m, raw, tier));
+        }
+    }
+    let mut st = conn
+        .prepare(
+            "SELECT i.uid, i.item_key, i.location, i.hero_key, i.slot,
+                    g.id IS NOT NULL, COALESCE(g.name_en, ''), COALESCE(g.name_pt, ''), COALESCE(g.grade, 'COMMON'),
+                    COALESCE(g.grade_rank, 0), COALESCE(g.gear, ''), COALESCE(g.level, 0), g.icon, g.unique_mod,
+                    COALESCE(f.locked, 0), COALESCE(f.note, '')
+             FROM inv_items i
+             LEFT JOIN g_items g ON g.id = i.item_key
+             LEFT JOIN item_flags f ON f.uid = i.uid
+             ORDER BY g.grade_rank DESC, g.level DESC, g.name_en",
+        )
+        .map_err(e)?;
+    let rows = st
+        .query_map([], |r| {
+            Ok(ItemView {
+                uid: r.get(0)?,
+                item_key: r.get(1)?,
+                location: r.get(2)?,
+                hero_key: r.get(3)?,
+                slot: r.get(4)?,
+                known: r.get(5)?,
+                name_en: r.get(6)?,
+                name_pt: r.get(7)?,
+                grade: r.get(8)?,
+                grade_rank: r.get(9)?,
+                gear: r.get(10)?,
+                level: r.get(11)?,
+                icon: r.get(12)?,
+                unique_mod: r.get(13)?,
+                locked: r.get(14)?,
+                note: r.get(15)?,
+                mods: vec![],
+            })
+        })
+        .map_err(e)?;
+    let mut out = Vec::new();
+    for row in rows {
+        let mut view = row.map_err(e)?;
+        if view.name_en.is_empty() {
+            view.name_en = format!("Item #{}", view.item_key);
+            view.name_pt = view.name_en.clone();
+        }
+        let mut mods = Vec::new();
+        for (src, stat, m, raw) in game_mods.get(&view.item_key).into_iter().flatten() {
+            let kind = ModKind::parse(m);
+            if let Some(md) = Mod::new(stat, kind, *raw) {
+                mods.push(md);
+            }
+            view.mods.push(ModView {
+                src: src.clone(),
+                stat: stat.clone(),
+                kind,
+                raw: *raw,
+                display: format_mod(stat, kind, *raw),
+                tier: None,
+            });
+        }
+        for (stat, m, raw, tier) in enchants.get(&view.uid).into_iter().flatten() {
+            let kind = ModKind::parse(m);
+            if let Some(md) = Mod::new(stat, kind, *raw) {
+                mods.push(md);
+            }
+            view.mods.push(ModView {
+                src: "enchant".into(),
+                stat: stat.clone(),
+                kind,
+                raw: *raw,
+                display: format_mod(stat, kind, *raw),
+                tier: Some(*tier),
+            });
+        }
+        out.push(ItemData { view, mods });
+    }
+    Ok(out)
+}
+
+pub fn inventory(conn: &Connection) -> Res<Vec<ItemView>> {
+    Ok(load_items(conn)?.into_iter().map(|i| i.view).collect())
+}
+
+struct HeroData {
+    view: HeroView,
+    base: serde_json::Map<String, serde_json::Value>,
+    attribute_keys: Vec<i64>,
+}
+
+impl HeroData {
+    fn slot_gear(&self, slot: usize) -> Option<&str> {
+        match slot {
+            0 => Some(self.view.main_gear.as_str()).filter(|s| !s.is_empty()),
+            1 => Some(self.view.sub_gear.as_str()).filter(|s| !s.is_empty()),
+            s => FIXED_SLOTS.get(s).copied().flatten(),
+        }
+    }
+    fn accepts(&self, gear: &str) -> Option<usize> {
+        (0..10).find(|s| self.slot_gear(*s) == Some(gear))
+    }
+}
+
+fn load_heroes(conn: &Connection) -> Res<Vec<HeroData>> {
+    let mut st = conn
+        .prepare(
+            "SELECT h.hero_key, h.class, h.name_en, h.name_pt, h.main_gear, h.sub_gear, h.base_json, h.attribute_keys,
+                    COALESCE(a.unlocked, 0), COALESCE(a.equipped_json, '[]')
+             FROM g_heroes h LEFT JOIN acc_heroes a ON a.hero_key = h.hero_key ORDER BY h.hero_key",
+        )
+        .map_err(e)?;
+    let rows = st
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, String>(6)?,
+                r.get::<_, String>(7)?,
+                r.get::<_, bool>(8)?,
+                r.get::<_, String>(9)?,
+            ))
+        })
+        .map_err(e)?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (hero_key, class, name_en, name_pt, main_gear, sub_gear, base, attrs, unlocked, equipped) = row.map_err(e)?;
+        let mut equipped: Vec<Option<String>> = serde_json::from_str(&equipped).unwrap_or_default();
+        equipped.resize(10, None);
+        out.push(HeroData {
+            view: HeroView {
+                hero_key,
+                class,
+                name_en,
+                name_pt,
+                main_gear,
+                sub_gear,
+                unlocked,
+                equipped,
+                summary: Summary::default(),
+            },
+            base: serde_json::from_str(&base).unwrap_or_default(),
+            attribute_keys: serde_json::from_str(&attrs).unwrap_or_default(),
+        });
+    }
+    Ok(out)
+}
+
+/// Mods fora dos itens: base do herói, passivas da árvore e runas da conta.
+fn hero_backdrop(conn: &Connection, hero: &HeroData) -> Res<Vec<Mod>> {
+    let mut mods = Vec::new();
+    for (stat, v) in &hero.base {
+        if let Some(m) = Mod::new(stat, ModKind::Flat, v.as_f64().unwrap_or(0.0)) {
+            mods.push(m);
+        }
+    }
+    let levels: HashMap<i64, i64> = {
+        let mut st = conn.prepare("SELECT key, level FROM acc_attributes").map_err(e)?;
+        let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).map_err(e)?;
+        rows.filter_map(Result::ok).collect()
+    };
+    let mut st = conn.prepare("SELECT stat, mod, value FROM g_passives WHERE key = ?1").map_err(e)?;
+    for key in &hero.attribute_keys {
+        let lvl = levels.get(key).copied().unwrap_or(0);
+        if lvl <= 0 {
+            continue;
+        }
+        let row: Option<(Option<String>, Option<String>, f64)> =
+            st.query_row([key], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional().map_err(e)?;
+        if let Some((Some(stat), m, value)) = row {
+            if let Some(md) = Mod::new(&stat, ModKind::parse(m.as_deref().unwrap_or("FLAT")), value * lvl as f64) {
+                mods.push(md);
+            }
+        }
+    }
+    // Runas da conta (valem para todos os heróis)
+    let mut st = conn
+        .prepare("SELECT g.stat, g.levels_json, a.level FROM acc_runes a JOIN g_runes g ON g.key = a.key WHERE a.level > 0")
+        .map_err(e)?;
+    let rows = st
+        .query_map([], |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?)))
+        .map_err(e)?;
+    for row in rows {
+        let (stat, levels_json, level) = row.map_err(e)?;
+        let Some(stat) = stat else { continue };
+        let (target, kind) = match stat.as_str() {
+            "AllHeroAttackDamage" => ("AttackDamage", ModKind::Flat),
+            "AllHeroAttackDamagePercent" => ("AttackDamage", ModKind::Additive),
+            "AllHeroArmor" => ("Armor", ModKind::Flat),
+            "AllHeroArmorPercent" => ("Armor", ModKind::Additive),
+            "AllHeroAttackSpeed" => ("AttackSpeed", ModKind::Additive),
+            "AllHeroMoveSpeed" => ("MovementSpeed", ModKind::Additive),
+            "IncreaseExpAmount" | "IncreaseGoldAmount" | "AdditionalExp" | "AdditionalGold" => (stat.as_str(), ModKind::Flat),
+            _ => continue,
+        };
+        let lv: Vec<serde_json::Value> = serde_json::from_str(&levels_json).unwrap_or_default();
+        let mut seen = HashSet::new();
+        let mut raw = 0.0;
+        for l in lv {
+            let lvl = l["level"].as_f64().unwrap_or(0.0) as i64;
+            if lvl <= level && seen.insert(lvl) {
+                raw += l["value"].as_f64().unwrap_or(0.0);
+            }
+        }
+        if let Some(md) = Mod::new(target, kind, raw) {
+            mods.push(md);
+        }
+    }
+    Ok(mods)
+}
+
+fn build_mods(backdrop: &[Mod], picks: &[Option<String>], items: &HashMap<&str, &ItemData>) -> Vec<Mod> {
+    let mut mods = backdrop.to_vec();
+    for uid in picks.iter().flatten() {
+        if let Some(it) = items.get(uid.as_str()) {
+            mods.extend(it.mods.iter().copied());
+        }
+    }
+    mods
+}
+
+pub fn heroes(conn: &Connection) -> Res<Vec<HeroView>> {
+    let items = load_items(conn)?;
+    let by_uid: HashMap<&str, &ItemData> = items.iter().map(|i| (i.view.uid.as_str(), i)).collect();
+    let mut out = Vec::new();
+    for h in load_heroes(conn)? {
+        let bd = hero_backdrop(conn, &h)?;
+        let mut v = h.view.clone();
+        v.summary = stats::summarize(&build_mods(&bd, &h.view.equipped, &by_uid), 50.0);
+        out.push(v);
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// Otimização
+// ---------------------------------------------------------------------------
+
+fn make_build(
+    picks: &[Option<String>],
+    hero: &HeroData,
+    backdrop: &[Mod],
+    items: &HashMap<&str, &ItemData>,
+    goal: &Goal,
+    current_value: Option<f64>,
+) -> BuildView {
+    let mods = build_mods(backdrop, picks, items);
+    let (value, meets) = optimizer::evaluate(&mods, goal);
+    let picks = (0..10)
+        .map(|slot| {
+            let uid = picks.get(slot).cloned().flatten();
+            let it = uid.as_deref().and_then(|u| items.get(u));
+            let taken = it.and_then(|i| i.view.hero_key).filter(|h| *h != hero.view.hero_key);
+            PickView {
+                slot,
+                gear: hero.slot_gear(slot).map(String::from),
+                changed: uid != hero.view.equipped[slot],
+                item_key: it.map(|i| i.view.item_key),
+                name_en: it.map(|i| i.view.name_en.clone()),
+                name_pt: it.map(|i| i.view.name_pt.clone()),
+                grade: it.map(|i| i.view.grade.clone()),
+                level: it.map(|i| i.view.level),
+                icon: it.and_then(|i| i.view.icon.clone()),
+                taken_from_hero: taken,
+                uid,
+            }
+        })
+        .collect();
+    BuildView {
+        picks,
+        summary: stats::summarize(&mods, goal.stage_level),
+        value,
+        meets,
+        delta_pct: current_value.filter(|c| *c > 0.0).map(|c| (value / c - 1.0) * 100.0),
+    }
+}
+
+pub fn optimize(conn: &Connection, req: &OptimizeRequest) -> Res<OptimizeResponse> {
+    let heroes = load_heroes(conn)?;
+    let hero = heroes.iter().find(|h| h.view.hero_key == req.hero_key).ok_or("Herói não encontrado")?;
+    let items = load_items(conn)?;
+    let by_uid: HashMap<&str, &ItemData> = items.iter().map(|i| (i.view.uid.as_str(), i)).collect();
+    let backdrop = hero_backdrop(conn, hero)?;
+
+    let slots: Vec<Vec<ItemCand>> = (0..10)
+        .map(|slot| {
+            let Some(gear) = hero.slot_gear(slot) else { return vec![] };
+            items
+                .iter()
+                .filter(|i| i.view.known && i.view.gear == gear)
+                .filter(|i| req.include_trading || i.view.location != "trading")
+                .filter(|i| req.include_other_heroes || i.view.hero_key.is_none() || i.view.hero_key == Some(hero.view.hero_key))
+                .map(|i| ItemCand { id: i.view.uid.clone(), mods: i.mods.clone() })
+                .collect()
+        })
+        .collect();
+
+    let current = make_build(&hero.view.equipped, hero, &backdrop, &by_uid, &req.goal, None);
+    let opts = OptOptions { top_n: req.top_n.unwrap_or(5).clamp(1, 20), ..Default::default() };
+    let (found, info) = optimizer::optimize(&backdrop, &slots, &req.goal, &opts);
+    let builds = found
+        .iter()
+        .map(|b| make_build(&b.picks, hero, &backdrop, &by_uid, &req.goal, Some(current.value)))
+        .collect();
+    Ok(OptimizeResponse { hero_key: hero.view.hero_key, current, builds, stats: info })
+}
+
+// ---------------------------------------------------------------------------
+// Análise de itens: upgrade / manter / descartável
+// ---------------------------------------------------------------------------
+
+pub fn analyze(conn: &Connection, hero_key: i64, goal: &Goal) -> Res<Vec<ItemAdvice>> {
+    let heroes = load_heroes(conn)?;
+    let hero = heroes.iter().find(|h| h.view.hero_key == hero_key).ok_or("Herói não encontrado")?;
+    let items = load_items(conn)?;
+    let by_uid: HashMap<&str, &ItemData> = items.iter().map(|i| (i.view.uid.as_str(), i)).collect();
+    let backdrop = hero_backdrop(conn, hero)?;
+    let current_mods = build_mods(&backdrop, &hero.view.equipped, &by_uid);
+    let (current_value, _) = optimizer::evaluate(&current_mods, goal);
+
+    // Heróis considerados ao decidir se um item é descartável
+    let any_unlocked = heroes.iter().any(|h| h.view.unlocked);
+    let pool: Vec<&HeroData> = heroes.iter().filter(|h| h.view.unlocked || !any_unlocked).collect();
+
+    // Acumuladores completos (todos os stats) para checar dominância
+    let all = StatSet::all();
+    let accs: Vec<stats::Acc> = items.iter().map(|i| all.acc_from(&i.mods)).collect();
+    let mut by_gear: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (idx, it) in items.iter().enumerate() {
+        by_gear.entry(it.view.gear.as_str()).or_default().push(idx);
+    }
+
+    let mut out = Vec::with_capacity(items.len());
+    for (idx, it) in items.iter().enumerate() {
+        let v = &it.view;
+        let slot = if v.known { hero.accepts(&v.gear) } else { None };
+        let swap_delta_pct = slot.and_then(|s| {
+            if hero.view.equipped[s].as_deref() == Some(v.uid.as_str()) {
+                return None;
+            }
+            let mut picks = hero.view.equipped.clone();
+            picks[s] = Some(v.uid.clone());
+            let (val, _) = optimizer::evaluate(&build_mods(&backdrop, &picks, &by_uid), goal);
+            (current_value > 0.0).then(|| (val / current_value - 1.0) * 100.0)
+        });
+        let dominated_by = by_gear
+            .get(v.gear.as_str())
+            .map(|same| {
+                same.iter()
+                    .filter(|&&j| j != idx)
+                    .filter(|&&j| v.unique_mod.is_none() || items[j].view.unique_mod == v.unique_mod)
+                    .filter(|&&j| accs[j].dominates(&accs[idx]))
+                    .count()
+            })
+            .unwrap_or(0);
+        let usable_heroes = pool.iter().filter(|h| h.accepts(&v.gear).is_some()).count();
+        let verdict = if v.location == "equipped" {
+            "equipped"
+        } else if v.locked {
+            "locked"
+        } else if swap_delta_pct.map(|d| d > 0.05).unwrap_or(false) {
+            "upgrade"
+        } else if v.known && usable_heroes > 0 && dominated_by >= usable_heroes {
+            "discard"
+        } else {
+            "keep"
+        };
+        out.push(ItemAdvice {
+            uid: v.uid.clone(),
+            slot,
+            swap_delta_pct,
+            dominated_by,
+            usable_heroes,
+            verdict: verdict.into(),
+        });
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// Dados do usuário
+// ---------------------------------------------------------------------------
+
+pub fn set_item_flag(conn: &Connection, uid: &str, locked: bool, note: &str) -> Res<()> {
+    conn.execute(
+        "INSERT INTO item_flags(uid, locked, note) VALUES (?1, ?2, ?3)
+         ON CONFLICT(uid) DO UPDATE SET locked = excluded.locked, note = excluded.note",
+        params![uid, locked, note],
+    )
+    .map_err(e)?;
+    Ok(())
+}
+
+pub fn save_build(conn: &Connection, name: &str, hero_key: i64, objective: &str, build: &BuildView) -> Res<i64> {
+    conn.execute(
+        "INSERT INTO builds(name, hero_key, objective, score, build_json) VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![name, hero_key, objective, build.value, serde_json::to_string(build).map_err(e)?],
+    )
+    .map_err(e)?;
+    Ok(conn.last_insert_rowid())
+}
+
+pub fn list_builds(conn: &Connection) -> Res<Vec<SavedBuild>> {
+    let mut st = conn
+        .prepare("SELECT id, name, hero_key, objective, score, build_json, created_at FROM builds ORDER BY id DESC")
+        .map_err(e)?;
+    let rows = st
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, f64>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, String>(6)?,
+            ))
+        })
+        .map_err(e)?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (id, name, hero_key, objective, score, json, created_at) = row.map_err(e)?;
+        if let Ok(build) = serde_json::from_str(&json) {
+            out.push(SavedBuild { id, name, hero_key, objective, score, build, created_at });
+        }
+    }
+    Ok(out)
+}
+
+pub fn delete_build(conn: &Connection, id: i64) -> Res<()> {
+    conn.execute("DELETE FROM builds WHERE id = ?1", [id]).map_err(e)?;
+    Ok(())
+}
+
+pub fn grades() -> Vec<&'static str> {
+    GRADES.to_vec()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::optimizer::Objective;
+    use crate::save::{SaveEnchant, SaveHero, SaveItem};
+
+    fn setup() -> Connection {
+        let mut conn = crate::db::open_in_memory().unwrap();
+        crate::gamedata::ensure_loaded(&mut conn).unwrap();
+        conn
+    }
+
+    fn ids_for(conn: &Connection, gear: &str, n: usize) -> Vec<i64> {
+        let mut st = conn.prepare("SELECT id FROM g_items WHERE gear = ?1 ORDER BY level, id").unwrap();
+        let v: Vec<i64> = st.query_map([gear], |r| r.get(0)).unwrap().filter_map(Result::ok).collect();
+        // pega itens espalhados entre os níveis
+        (0..n).map(|i| v[i * (v.len() - 1) / (n - 1).max(1)]).collect()
+    }
+
+    #[test]
+    fn import_optimize_analyze() {
+        let mut conn = setup();
+        let mut items = Vec::new();
+        let mut uid = 1_000_000_000_000_000u64;
+        let mut next = |key: i64, enchants: Vec<SaveEnchant>| {
+            uid += 1;
+            items.push(SaveItem { uid: uid.to_string(), item_key: key, enchants });
+            uid.to_string()
+        };
+        let swords = ids_for(&conn, "SWORD", 3);
+        let shields = ids_for(&conn, "SHIELD", 2);
+        let helmets = ids_for(&conn, "HELMET", 2);
+        let rings = ids_for(&conn, "RING", 2);
+        let weak_sword = next(swords[0], vec![]);
+        let _mid_sword = next(swords[1], vec![]);
+        let _best_sword = next(swords[2], vec![SaveEnchant { stat_type: 3, mod_type: 0, value: 50.0, tier: 1 }]);
+        let shield = next(shields[0], vec![]);
+        let _shield2 = next(shields[1], vec![]);
+        let _h1 = next(helmets[0], vec![]);
+        let _h2 = next(helmets[1], vec![]);
+        let _r1 = next(rings[0], vec![]);
+        let _r2 = next(rings[1], vec![]);
+        let save = ParsedSave {
+            items,
+            heroes: vec![SaveHero {
+                hero_key: 101,
+                unlocked: true,
+                equipped: {
+                    let mut v = vec![None; 10];
+                    v[0] = Some(weak_sword.clone());
+                    v[1] = Some(shield.clone());
+                    v
+                },
+            }],
+            attributes: vec![(101001, 3)],
+            runes: vec![],
+            inventory: vec![],
+            stash: vec![],
+            trading: vec![],
+        };
+        let info = import_parsed(&mut conn, &save, "teste.es3").unwrap();
+        assert_eq!(info.items, 9);
+        assert_eq!(info.unknown_items, 0);
+
+        let inv = inventory(&conn).unwrap();
+        assert_eq!(inv.len(), 9);
+        let ws = inv.iter().find(|i| i.uid == weak_sword).unwrap();
+        assert_eq!(ws.location, "equipped");
+        assert!(ws.mods.iter().any(|m| m.src == "base" && m.stat == "AttackDamage"));
+
+        let goal = Goal { objective: Objective::Dps, stage_level: 50.0, min_ehp: None };
+        let res = optimize(&conn, &OptimizeRequest { hero_key: 101, goal: goal.clone(), include_other_heroes: false, include_trading: false, top_n: Some(3) }).unwrap();
+        let best = &res.builds[0];
+        assert!(best.value >= res.current.value);
+        assert!(best.delta_pct.unwrap() > 0.0, "a espada de nível alto deve aumentar o DPS");
+        assert!(best.picks[0].changed);
+
+        let advice = analyze(&conn, 101, &goal).unwrap();
+        let w = advice.iter().find(|a| a.uid == weak_sword).unwrap();
+        assert_eq!(w.verdict, "equipped");
+        assert!(advice.iter().any(|a| a.verdict == "upgrade"));
+
+        // Reimportação preserva flags do usuário
+        set_item_flag(&conn, &weak_sword, true, "favorita").unwrap();
+        import_parsed(&mut conn, &save, "teste.es3").unwrap();
+        let inv = inventory(&conn).unwrap();
+        assert!(inv.iter().find(|i| i.uid == weak_sword).unwrap().locked);
+
+        let id = save_build(&conn, "DPS", 101, "dps", best).unwrap();
+        assert_eq!(list_builds(&conn).unwrap()[0].id, id);
+        delete_build(&conn, id).unwrap();
+        assert!(list_builds(&conn).unwrap().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod demo_dump {
+    use super::*;
+    use crate::optimizer::Objective;
+    use crate::save::{SaveEnchant, SaveHero, SaveItem};
+
+    /// Gera um inventário fictício e grava as respostas da API em JSON.
+    /// Uso: TBH_DUMP_DIR=/tmp/x cargo test demo_dump -- --ignored
+    #[test]
+    #[ignore]
+    fn dump() {
+        let dir = std::env::var("TBH_DUMP_DIR").expect("TBH_DUMP_DIR");
+        let mut conn = crate::db::open_in_memory().unwrap();
+        crate::gamedata::ensure_loaded(&mut conn).unwrap();
+        let mut seed = 42u64;
+        let mut rnd = move || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as f64 / (1u64 << 31) as f64
+        };
+        let mut st = conn.prepare("SELECT id, gear FROM g_items WHERE level BETWEEN 30 AND 70").unwrap();
+        let pool: Vec<(i64, String)> = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().filter_map(Result::ok).collect();
+        drop(st);
+        let mut items = Vec::new();
+        for i in 0..160 {
+            let (key, _) = &pool[(rnd() * pool.len() as f64) as usize % pool.len()];
+            let n = (rnd() * 3.0) as usize;
+            let enchants = (0..n)
+                .map(|_| SaveEnchant {
+                    stat_type: [1, 2, 3, 4, 5, 6][(rnd() * 6.0) as usize % 6],
+                    mod_type: (rnd() * 2.0) as i64,
+                    value: (rnd() * 200.0).round() + 10.0,
+                    tier: 1 + (rnd() * 3.0) as i64,
+                })
+                .collect();
+            items.push(SaveItem { uid: format!("6388000000000{i:05}"), item_key: *key, enchants });
+        }
+        let gear_of = |uid: &str, items: &Vec<SaveItem>, pool: &Vec<(i64, String)>| {
+            let k = items.iter().find(|i| i.uid == uid).unwrap().item_key;
+            pool.iter().find(|p| p.0 == k).unwrap().1.clone()
+        };
+        let mut heroes = Vec::new();
+        let mut used = HashSet::new();
+        for (hk, main, sub) in [(101, "SWORD", "SHIELD"), (201, "BOW", "ARROW"), (301, "STAFF", "ORB")] {
+            let wanted = [main, sub, "HELMET", "ARMOR", "GLOVES", "BOOTS", "AMULET", "EARING", "RING", "BRACER"];
+            let mut eq = vec![None; 10];
+            for (s, g) in wanted.iter().enumerate() {
+                if let Some(it) = items.iter().find(|it| !used.contains(&it.uid) && gear_of(&it.uid, &items, &pool) == *g && rnd() < 0.8) {
+                    used.insert(it.uid.clone());
+                    eq[s] = Some(it.uid.clone());
+                }
+            }
+            heroes.push(SaveHero { hero_key: hk, unlocked: true, equipped: eq });
+        }
+        let save = ParsedSave {
+            stash: items.iter().filter(|i| !used.contains(&i.uid)).map(|i| i.uid.clone()).collect(),
+            items,
+            heroes,
+            attributes: vec![(101001, 3), (101002, 8)],
+            runes: vec![(408, 3)],
+            inventory: vec![],
+            trading: vec![],
+        };
+        import_parsed(&mut conn, &save, "SaveFile_Live.es3").unwrap();
+        let w = |name: &str, v: serde_json::Value| std::fs::write(format!("{dir}/{name}.json"), v.to_string()).unwrap();
+        w("status", serde_json::to_value(status(&conn, "C:\\Users\\voce\\AppData\\Roaming\\dev.local.tbh-inventory\\tbh.db").unwrap()).unwrap());
+        w("heroes", serde_json::to_value(super::heroes(&conn).unwrap()).unwrap());
+        w("inventory", serde_json::to_value(inventory(&conn).unwrap()).unwrap());
+        let goal = Goal { objective: Objective::Dps, stage_level: 50.0, min_ehp: None };
+        let req = OptimizeRequest { hero_key: 101, goal: goal.clone(), include_other_heroes: false, include_trading: false, top_n: Some(5) };
+        let t = std::time::Instant::now();
+        w("optimize", serde_json::to_value(optimize(&conn, &req).unwrap()).unwrap());
+        eprintln!("optimize took {:?}", t.elapsed());
+        w("analyze", serde_json::to_value(analyze(&conn, 101, &goal).unwrap()).unwrap());
+    }
+}

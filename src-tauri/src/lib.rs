@@ -1,0 +1,129 @@
+mod db;
+mod gamedata;
+mod optimizer;
+mod save;
+mod service;
+mod stats;
+
+use std::path::PathBuf;
+use std::sync::Mutex;
+
+use rusqlite::Connection;
+use tauri::{Manager, State};
+
+use optimizer::Goal;
+use service::{
+    AppStatus, BuildView, HeroView, ImportInfo, ItemAdvice, ItemView, OptimizeRequest, OptimizeResponse, Res,
+    SavedBuild,
+};
+
+pub struct AppState {
+    db: Mutex<Connection>,
+    db_path: PathBuf,
+}
+
+impl AppState {
+    fn conn(&self) -> Res<std::sync::MutexGuard<'_, Connection>> {
+        self.db.lock().map_err(|_| "banco de dados indisponível".to_string())
+    }
+}
+
+#[tauri::command]
+fn app_status(state: State<'_, AppState>) -> Res<AppStatus> {
+    service::status(&*state.conn()?, &state.db_path.to_string_lossy())
+}
+
+#[tauri::command]
+fn import_save(state: State<'_, AppState>, path: Option<String>, password: Option<String>) -> Res<ImportInfo> {
+    let path = match path.filter(|p| !p.trim().is_empty()) {
+        Some(p) => PathBuf::from(p),
+        None => save::default_save_path().ok_or("Não foi possível localizar a pasta do usuário")?,
+    };
+    if !path.exists() {
+        return Err(format!("Save não encontrado em {}", path.display()));
+    }
+    service::import_save_file(&mut *state.conn()?, &path, password.as_deref())
+}
+
+#[tauri::command]
+async fn refresh_game_data(state: State<'_, AppState>) -> Res<usize> {
+    let raw = gamedata::RawGameData::download().await?;
+    let mut conn = state.conn()?;
+    gamedata::ingest(&mut conn, &raw, "taskbarhero.wiki (atualizado)").map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn list_heroes(state: State<'_, AppState>) -> Res<Vec<HeroView>> {
+    service::heroes(&*state.conn()?)
+}
+
+#[tauri::command]
+fn list_inventory(state: State<'_, AppState>) -> Res<Vec<ItemView>> {
+    service::inventory(&*state.conn()?)
+}
+
+#[tauri::command]
+fn set_item_flag(state: State<'_, AppState>, uid: String, locked: bool, note: String) -> Res<()> {
+    service::set_item_flag(&*state.conn()?, &uid, locked, &note)
+}
+
+#[tauri::command]
+async fn optimize(state: State<'_, AppState>, req: OptimizeRequest) -> Res<OptimizeResponse> {
+    service::optimize(&*state.conn()?, &req)
+}
+
+#[tauri::command]
+async fn analyze_items(state: State<'_, AppState>, hero_key: i64, goal: Goal) -> Res<Vec<ItemAdvice>> {
+    service::analyze(&*state.conn()?, hero_key, &goal)
+}
+
+#[tauri::command]
+fn save_build(state: State<'_, AppState>, name: String, hero_key: i64, objective: String, build: BuildView) -> Res<i64> {
+    service::save_build(&*state.conn()?, &name, hero_key, &objective, &build)
+}
+
+#[tauri::command]
+fn list_builds(state: State<'_, AppState>) -> Res<Vec<SavedBuild>> {
+    service::list_builds(&*state.conn()?)
+}
+
+#[tauri::command]
+fn delete_build(state: State<'_, AppState>, id: i64) -> Res<()> {
+    service::delete_build(&*state.conn()?, id)
+}
+
+#[tauri::command]
+fn list_grades() -> Vec<&'static str> {
+    service::grades()
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .setup(|app| {
+            let dir = app.path().app_data_dir()?;
+            std::fs::create_dir_all(&dir)?;
+            let db_path = dir.join("tbh.db");
+            let mut conn = db::open(&db_path)?;
+            gamedata::ensure_loaded(&mut conn)?;
+            app.manage(AppState { db: Mutex::new(conn), db_path });
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            app_status,
+            import_save,
+            refresh_game_data,
+            list_heroes,
+            list_inventory,
+            set_item_flag,
+            optimize,
+            analyze_items,
+            save_build,
+            list_builds,
+            delete_build,
+            list_grades,
+        ])
+        .run(tauri::generate_context!())
+        .expect("erro ao iniciar o aplicativo");
+}
