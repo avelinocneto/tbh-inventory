@@ -37,12 +37,12 @@ inconsistente: Chance de bloqueio (raw/1000) e Redução de dano (raw/10).
 
 ## Rodando
 
-Pré-requisitos no Windows: [Rust](https://rustup.rs), Node.js 18+ e o WebView2 (já vem no Windows 10/11).
+Pré-requisitos no Windows: [Rust](https://rustup.rs), [Bun](https://bun.sh) e o WebView2 (já vem no Windows 10/11).
 
 ```bash
-npm install
-npm run tauri dev      # desenvolvimento
-npm run tauri build    # gera o instalador em src-tauri/target/release/bundle/
+bun install
+bun run tauri dev      # desenvolvimento
+bun run tauri build    # gera o instalador em src-tauri/target/release/bundle/
 ```
 
 O banco fica em `%APPDATA%\dev.local.tbh-inventory\tbh.db`.
