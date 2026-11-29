@@ -34,6 +34,12 @@ criado: 2026-11-24
   - `priceoverview` precisa do nome exato → preços em lote via `https://taskbarhero.wiki/market/prices?cur=7&keys=...` (7 = BRL).
   - Só 820 de 5.760 equipamentos são `marketable`.
 
+## Regiões (2026-11-29)
+- 120 estágios: 4 dificuldades (Normal, Nightmare, Hell, Torment) × 3 atos × (9 estágios + chefe de ato); níveis 1–95.
+- `https://taskbarhero.wiki/data/stages/<id>.json` traz HP/ataque dos monstros já escalados; velocidade de ataque e elemento vêm de `monsters.json`.
+- Modelo: alvo único; dano da onda = dano/s × TTK × N(N+1)/2; margem = (vida + cura) / dano.
+- Vagas no grupo = 2 + runas `UnlockArrangeSlotCount`.
+
 ## Pendências / ideias
 - Validar com um save real (só testado com save sintético).
 - Mods únicos e bônus por tipo de dano ainda fora do cálculo.

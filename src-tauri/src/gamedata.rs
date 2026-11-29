@@ -44,6 +44,8 @@ pub struct RawGameData {
     pub heroes: Vec<Value>,
     pub passive_skills: Vec<Value>,
     pub rune_tree: Value,
+    pub stages: Vec<Value>,
+    pub monsters: Vec<Value>,
 }
 
 fn as_vec(v: Value) -> Vec<Value> {
@@ -65,6 +67,8 @@ impl RawGameData {
             heroes: as_vec(v["heroes"].take()),
             passive_skills: as_vec(v["passive_skills"].take()),
             rune_tree: v["rune_tree"].take(),
+            stages: as_vec(v["stages"].take()),
+            monsters: as_vec(v["monsters"].take()),
         })
     }
 
@@ -88,6 +92,17 @@ impl RawGameData {
             heroes: as_vec(get(&client, "heroes").await?),
             passive_skills: as_vec(get(&client, "passive_skills").await?),
             rune_tree: get(&client, "rune_tree").await?,
+            monsters: as_vec(get(&client, "monsters").await?),
+            stages: {
+                let list = as_vec(get(&client, "stages").await?);
+                let mut out = Vec::with_capacity(list.len());
+                for s in list {
+                    if let Some(key) = s.get("key").and_then(|k| k.as_i64()) {
+                        out.push(get(&client, &format!("stages/{key}")).await?);
+                    }
+                }
+                out
+            },
         })
     }
 }
@@ -235,16 +250,64 @@ pub fn ingest(conn: &mut Connection, raw: &RawGameData, source: &str) -> rusqlit
             ])?;
         }
     }
+    {
+        tx.execute("DELETE FROM g_stages", [])?;
+        let mons: HashMap<i64, &Value> =
+            raw.monsters.iter().filter_map(|m| Some((m.get("MonsterKey")?.as_i64()?, m))).collect();
+        let conv = |m: &Value| -> Option<Value> {
+            let hp = m.get("hp")?.as_f64()?;
+            let key = m.get("key").and_then(|k| k.as_i64()).unwrap_or(0);
+            let base = mons.get(&key);
+            Some(serde_json::json!({
+                "name_en": name(m.get("name"), "en-US"),
+                "name_pt": name(m.get("name"), "pt-BR"),
+                "hp": hp,
+                "atk": n(m, "atk"),
+                "attack_speed": base.map(|b| n(b, "AttackSpeed")).unwrap_or(100.0) / 100.0,
+                "element": base
+                    .and_then(|b| b.get("attackElements")?.as_array()?.first()?.as_str().map(String::from))
+                    .unwrap_or_else(|| "Physical".into()),
+                "spawn_pct": n(m, "spawnPct"),
+            }))
+        };
+        let mut ins = tx.prepare(
+            "INSERT OR REPLACE INTO g_stages(key, act, no, level, difficulty, type, name_en, name_pt, waves, per_wave, monsters_json, boss_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+        )?;
+        for st in &raw.stages {
+            let Some(key) = st.get("key").and_then(|k| k.as_i64()) else { continue };
+            let monsters: Vec<Value> = st
+                .get("monsters")
+                .and_then(|m| m.as_array())
+                .map(|a| a.iter().filter_map(conv).collect())
+                .unwrap_or_default();
+            let boss = st.get("boss").and_then(conv);
+            ins.execute(params![
+                key,
+                n(st, "act") as i64,
+                n(st, "no") as i64,
+                n(st, "level") as i64,
+                s(st, "difficulty").unwrap_or_default(),
+                s(st, "type").unwrap_or_default(),
+                name(st.get("name"), "en-US"),
+                name(st.get("name"), "pt-BR"),
+                n(st, "waves") as i64,
+                n(st, "perWave") as i64,
+                Value::Array(monsters).to_string(),
+                boss.map(|b| b.to_string()),
+            ])?;
+        }
+    }
     db::set_meta(&tx, "game_data_source", source)?;
     db::set_meta(&tx, "game_data_items", &count.to_string())?;
-    db::set_meta(&tx, "game_data_schema", "2")?;
+    db::set_meta(&tx, "game_data_schema", "3")?;
     tx.commit()?;
     Ok(count)
 }
 
 /// Garante que o catálogo existe (na primeira execução usa o snapshot).
 pub fn ensure_loaded(conn: &mut Connection) -> Result<(), String> {
-    if db::get_meta(conn, "game_data_source").is_some() && db::get_meta(conn, "game_data_schema").as_deref() == Some("2") {
+    if db::get_meta(conn, "game_data_source").is_some() && db::get_meta(conn, "game_data_schema").as_deref() == Some("3") {
         return Ok(());
     }
     let raw = RawGameData::snapshot()?;
@@ -273,5 +336,12 @@ mod tests {
             )
             .unwrap();
         assert_eq!(base, 712.0);
+        let stages: i64 = conn.query_row("SELECT COUNT(*) FROM g_stages", [], |r| r.get(0)).unwrap();
+        assert_eq!(stages, 120);
+        let (lvl, mons): (i64, String) = conn
+            .query_row("SELECT level, monsters_json FROM g_stages WHERE key = 4209", [], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap();
+        assert_eq!(lvl, 90);
+        assert!(mons.contains("Fire"));
     }
 }

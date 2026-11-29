@@ -2,6 +2,7 @@ mod db;
 mod gamedata;
 mod market;
 mod optimizer;
+mod regions;
 mod save;
 mod service;
 mod stats;
@@ -14,7 +15,7 @@ use tauri::{Manager, State};
 
 use optimizer::Goal;
 use service::{
-    AppStatus, AutoResponse, BuildView, HeroView, ImportInfo, ItemAdvice, ItemView, MarketReport, OptimizeRequest,
+    AppStatus, AutoResponse, BuildView, HeroView, ImportInfo, ItemAdvice, ItemView, MarketReport, OptimizeRequest, RegionReport,
     OptimizeResponse, Res, SavedBuild,
 };
 
@@ -114,6 +115,11 @@ fn market_report(state: State<'_, AppState>) -> Res<MarketReport> {
 }
 
 #[tauri::command]
+async fn region_report(state: State<'_, AppState>, use_suggested: bool) -> Res<RegionReport> {
+    service::region_report(&*state.conn()?, use_suggested)
+}
+
+#[tauri::command]
 fn list_grades() -> Vec<&'static str> {
     service::grades()
 }
@@ -148,6 +154,7 @@ pub fn run() {
             auto_configure,
             refresh_prices,
             market_report,
+            region_report,
         ])
         .run(tauri::generate_context!())
         .expect("erro ao iniciar o aplicativo");

@@ -5,7 +5,8 @@ campos e idiomas (en-US, pt-BR) que o app usa.
 
 Uso: python3 scripts/build_gamedata.py <pasta_com_os_json_da_wiki>
 A pasta deve conter: items.json, items_detail.json, gear_types.json,
-heroes.json, passive_skills.json, rune_tree.json
+heroes.json, passive_skills.json, rune_tree.json, monsters.json e a subpasta
+stages/ com um <id>.json por estágio (https://taskbarhero.wiki/data/stages/<id>.json)
 """
 import gzip, json, os, sys
 
@@ -44,7 +45,28 @@ def main(src):
     runes = {"nodes": [{"key": n["key"], "stat": n.get("stat"), "name": i18n(n.get("name")),
                         "levels": [{"level": l["level"], "value": l.get("value")} for l in n.get("levels") or []]}
                        for n in rt["nodes"]]}
-    out = {"items": items, "items_detail": details, "gear_types": load("gear_types.json"),
+    def tr(v):
+        if isinstance(v, dict) and "en-US" in v:
+            return i18n(v)
+        return v
+
+    def mon(m):
+        return {k: tr(m.get(k)) for k in ("key", "name", "hp", "atk", "spawnPct", "type")} if m else None
+
+    stages = []
+    sdir = os.path.join(src, "stages")
+    for f in sorted(os.listdir(sdir)):
+        s = json.load(open(os.path.join(sdir, f), encoding="utf-8"))
+        stages.append({
+            "key": s["key"], "act": s.get("act"), "no": s.get("no"), "level": s.get("level"),
+            "type": s.get("type"), "difficulty": s.get("difficulty"), "name": i18n(s.get("name")),
+            "waves": s.get("waves"), "perWave": s.get("perWave"),
+            "monsters": [mon(m) for m in s.get("monsters") or [] if m.get("hp") is not None],
+            "boss": mon(s.get("boss")),
+        })
+    monsters = [{"MonsterKey": m["MonsterKey"], "AttackSpeed": m.get("AttackSpeed"),
+                 "attackElements": m.get("attackElements")} for m in load("monsters.json")]
+    out = {"stages": stages, "monsters": monsters, "items": items, "items_detail": details, "gear_types": load("gear_types.json"),
            "heroes": heroes, "passive_skills": passives, "rune_tree": runes}
     dst = os.path.join(os.path.dirname(__file__), "..", "src-tauri", "resources", "gamedata.json.gz")
     raw = json.dumps(out, ensure_ascii=False, separators=(",", ":")).encode()

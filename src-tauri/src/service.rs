@@ -1082,6 +1082,172 @@ pub fn market_report(conn: &Connection) -> Res<MarketReport> {
     })
 }
 
+// ---------------------------------------------------------------------------
+// Regiões: quais heróis rendem mais em cada estágio
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StageEval {
+    pub key: i64,
+    pub act: i64,
+    pub no: i64,
+    pub level: i64,
+    pub difficulty: String,
+    pub kind: String,
+    pub name_en: String,
+    pub name_pt: String,
+    pub waves: i64,
+    pub per_wave: i64,
+    pub elements: Vec<String>,
+    pub boss_name_pt: Option<String>,
+    pub ranking: Vec<crate::regions::HeroStage>,
+    /// Melhor grupo (até o tamanho permitido pelas runas) entre os que aguentam
+    pub party: Vec<i64>,
+    pub party_clear_secs: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HeroRegionSummary {
+    pub hero_key: i64,
+    pub dps: f64,
+    pub max_hp: f64,
+    /// Estágio mais alto que o herói aguenta sozinho (veredito ok ou fácil)
+    pub best_stage: Option<i64>,
+    pub best_stage_name_pt: Option<String>,
+    pub best_stage_level: Option<i64>,
+    pub best_stage_difficulty: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RegionReport {
+    pub use_suggested: bool,
+    pub party_size: usize,
+    pub heroes: Vec<HeroRegionSummary>,
+    pub stages: Vec<StageEval>,
+}
+
+fn party_size(conn: &Connection) -> Res<usize> {
+    let mut st = conn
+        .prepare("SELECT g.levels_json, a.level FROM acc_runes a JOIN g_runes g ON g.key = a.key WHERE g.stat = 'UnlockArrangeSlotCount' AND a.level > 0")
+        .map_err(e)?;
+    let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))).map_err(e)?;
+    let mut extra = 0.0;
+    for row in rows {
+        let (json, level) = row.map_err(e)?;
+        let lv: Vec<serde_json::Value> = serde_json::from_str(&json).unwrap_or_default();
+        let mut seen = HashSet::new();
+        for l in lv {
+            let n = l["level"].as_f64().unwrap_or(0.0) as i64;
+            if n <= level && seen.insert(n) {
+                extra += l["value"].as_f64().unwrap_or(1.0);
+            }
+        }
+    }
+    Ok(2 + extra.round().max(0.0) as usize)
+}
+
+pub fn region_report(conn: &Connection, use_suggested: bool) -> Res<RegionReport> {
+    use crate::regions::{evaluate, Enemy, Fighter, StageInput};
+    let heroes = load_heroes(conn)?;
+    let active: Vec<&HeroData> = heroes.iter().filter(|h| h.view.unlocked).collect();
+    if active.is_empty() {
+        return Err("Nenhum herói desbloqueado. Importe o save primeiro.".into());
+    }
+    let items = load_items(conn)?;
+    let by_uid: HashMap<&str, &ItemData> = items.iter().map(|i| (i.view.uid.as_str(), i)).collect();
+    let suggested: HashMap<i64, Vec<Option<String>>> = if use_suggested {
+        auto_configure(conn, 50.0, false)?
+            .heroes
+            .into_iter()
+            .map(|h| (h.hero_key, h.suggested.picks.into_iter().map(|p| p.uid).collect()))
+            .collect()
+    } else {
+        HashMap::new()
+    };
+    let mut fighters = Vec::with_capacity(active.len());
+    for h in &active {
+        let picks = suggested.get(&h.view.hero_key).unwrap_or(&h.view.equipped);
+        let mods = build_mods(&hero_backdrop(conn, h)?, picks, &by_uid);
+        fighters.push((h.view.hero_key, Fighter::from_mods(&mods)));
+    }
+    let size = party_size(conn)?;
+
+    let mut st = conn
+        .prepare(
+            "SELECT key, act, no, level, difficulty, type, name_en, name_pt, waves, per_wave, monsters_json, boss_json
+             FROM g_stages ORDER BY level, key",
+        )
+        .map_err(e)?;
+    let rows = st
+        .query_map([], |r| {
+            Ok((
+                (r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?, r.get::<_, i64>(3)?),
+                (r.get::<_, String>(4)?, r.get::<_, String>(5)?, r.get::<_, String>(6)?, r.get::<_, String>(7)?),
+                (r.get::<_, i64>(8)?, r.get::<_, i64>(9)?, r.get::<_, String>(10)?, r.get::<_, Option<String>>(11)?),
+            ))
+        })
+        .map_err(e)?;
+    let mut stages = Vec::new();
+    for row in rows {
+        let ((key, act, no, level), (difficulty, kind, name_en, name_pt), (waves, per_wave, mons, boss)) = row.map_err(e)?;
+        let monsters: Vec<Enemy> = serde_json::from_str(&mons).unwrap_or_default();
+        let boss: Option<Enemy> = boss.and_then(|b| serde_json::from_str(&b).ok());
+        let input = StageInput { level: level as f64, waves: waves as f64, per_wave: per_wave as f64, monsters: &monsters, boss: boss.as_ref() };
+        let mut ranking: Vec<_> = fighters.iter().map(|(k, f)| evaluate(*k, f, &input)).collect();
+        let viable = |v: &str| v == "facil" || v == "ok";
+        let worst = |h: &crate::regions::HeroStage| [h.wave_margin, h.boss_margin].into_iter().flatten().fold(f64::INFINITY, f64::min);
+        ranking.sort_by(|a, b| {
+            viable(&b.verdict)
+                .cmp(&viable(&a.verdict))
+                .then_with(|| if viable(&a.verdict) { a.clear_secs.total_cmp(&b.clear_secs) } else { worst(b).total_cmp(&worst(a)) })
+        });
+        let party: Vec<&crate::regions::HeroStage> = ranking.iter().filter(|h| viable(&h.verdict)).take(size).collect();
+        let party_clear_secs = (!party.is_empty()).then(|| 1.0 / party.iter().map(|h| 1.0 / h.clear_secs.max(1e-9)).sum::<f64>());
+        let mut elements: Vec<String> = monsters.iter().chain(boss.iter()).map(|m| m.element.clone()).collect();
+        elements.sort();
+        elements.dedup();
+        stages.push(StageEval {
+            key,
+            act,
+            no,
+            level,
+            difficulty,
+            kind,
+            name_en,
+            name_pt,
+            waves,
+            per_wave,
+            elements,
+            boss_name_pt: boss.as_ref().map(|b| if b.name_pt.is_empty() { b.name_en.clone() } else { b.name_pt.clone() }),
+            party: party.iter().map(|h| h.hero_key).collect(),
+            party_clear_secs,
+            ranking,
+        });
+    }
+    let heroes = fighters
+        .iter()
+        .map(|(k, f)| {
+            let best = stages
+                .iter()
+                .filter(|s| s.ranking.iter().any(|h| h.hero_key == *k && (h.verdict == "facil" || h.verdict == "ok")))
+                .max_by_key(|s| (s.level, s.key));
+            HeroRegionSummary {
+                hero_key: *k,
+                dps: f.dps,
+                max_hp: f.hp,
+                best_stage: best.map(|s| s.key),
+                best_stage_name_pt: best.map(|s| if s.name_pt.is_empty() { s.name_en.clone() } else { s.name_pt.clone() }),
+                best_stage_level: best.map(|s| s.level),
+                best_stage_difficulty: best.map(|s| s.difficulty.clone()),
+            }
+        })
+        .collect();
+    Ok(RegionReport { use_suggested, party_size: size, heroes, stages })
+}
+
 pub fn grades() -> Vec<&'static str> {
     GRADES.to_vec()
 }
@@ -1189,6 +1355,11 @@ mod tests {
         assert_eq!(rep.items[0].item_key, key);
         assert!(rep.items[0].steam_url.contains("appid=3678970"));
 
+        let reg = region_report(&conn, true).unwrap();
+        assert_eq!(reg.stages.len(), 120);
+        assert_eq!(reg.party_size, 2);
+        assert!(reg.stages[0].ranking[0].verdict == "facil", "o estágio 1 deve ser fácil");
+
         let id = save_build(&conn, "DPS", 101, "dps", best).unwrap();
         assert_eq!(list_builds(&conn).unwrap()[0].id, id);
         delete_build(&conn, id).unwrap();
@@ -1284,6 +1455,8 @@ mod demo_dump {
             store_prices(&mut conn, 7, &prices).unwrap();
         }
         w("market", serde_json::to_value(market_report(&conn).unwrap()).unwrap());
+        w("regions", serde_json::to_value(region_report(&conn, true).unwrap()).unwrap());
+        w("regions_current", serde_json::to_value(region_report(&conn, false).unwrap()).unwrap());
     }
 }
 

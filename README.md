@@ -10,6 +10,10 @@ calcula as **melhores combinações de equipamentos** para cada herói. Tudo rod
 - **Configurador automático**: define sozinho o papel de cada herói pela classe (Knight = tanque, Priest = suporte,
   Slayer = lutador, Ranger/Hunter/Sorcerer = dano) e distribui os itens entre **todos os heróis ao mesmo tempo**, sem
   repetir item. Também mostra quais stats mais rendem para cada herói (para escolher encantamentos e gemas).
+- **Regiões**: para cada um dos 120 estágios (Normal, Pesadelo, Inferno e Tormento), estima o tempo de cada herói
+  para limpar as ondas e o chefe e se ele aguenta o dano (armadura contra o nível do estágio, resistência ao elemento
+  dos monstros, esquiva, bloqueio, regeneração e roubo de vida). Sugere o melhor grupo, respeitando as vagas liberadas
+  pelas runas, e mostra até onde cada herói vai sozinho. Funciona com as builds atuais ou com as do Configurador.
 - **Mercado da Steam**: preço (menor oferta e mediana) de cada item negociável do inventário, valor total, item mais
   valioso e quanto dá para vender sem perder nada (itens descartáveis). Os preços vêm da taskbarhero.wiki, que
   acompanha o Mercado da Steam, e cada item abre a busca correspondente no mercado.
@@ -71,6 +75,8 @@ src-tauri/src/
   gamedata.rs            catálogo do jogo (snapshot embutido + download da wiki)
   stats.rs               modelo de stats, DPS e EHP
   optimizer.rs           busca das melhores builds (poda por dominância + beam search)
+  regions.rs             modelo de combate por estágio (tempo para limpar e sobrevivência)
+  market.rs              preços do Mercado da Steam
   service.rs             importação, consultas, otimização e análise
   db.rs                  schema SQLite e migrações
   lib.rs                 comandos Tauri

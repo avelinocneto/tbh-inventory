@@ -113,6 +113,23 @@ CREATE TABLE market_prices (
     fetched_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
 );
 "#,
+    r#"
+-- Estágios (regiões) e seus monstros, com HP/ataque já escalados pelo nível
+CREATE TABLE g_stages (
+    key INTEGER PRIMARY KEY,
+    act INTEGER NOT NULL,
+    no INTEGER NOT NULL,
+    level INTEGER NOT NULL,
+    difficulty TEXT NOT NULL,
+    type TEXT NOT NULL,
+    name_en TEXT NOT NULL,
+    name_pt TEXT NOT NULL,
+    waves INTEGER NOT NULL,
+    per_wave INTEGER NOT NULL,
+    monsters_json TEXT NOT NULL,  -- [{name_en, name_pt, hp, atk, attack_speed, element, spawn_pct}]
+    boss_json TEXT                -- mesmo formato, ou NULL
+);
+"#,
 ];
 
 pub fn open(path: &Path) -> rusqlite::Result<Connection> {

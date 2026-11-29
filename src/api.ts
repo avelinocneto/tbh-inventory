@@ -194,6 +194,50 @@ export interface MarketReport {
   items: MarketItem[];
 }
 
+export interface HeroStage {
+  heroKey: number;
+  dps: number;
+  clearSecs: number;
+  waveMargin: number | null;
+  bossMargin: number | null;
+  verdict: "facil" | "ok" | "arriscado" | "impossivel";
+}
+
+export interface StageEval {
+  key: number;
+  act: number;
+  no: number;
+  level: number;
+  difficulty: string;
+  kind: string;
+  nameEn: string;
+  namePt: string;
+  waves: number;
+  perWave: number;
+  elements: string[];
+  bossNamePt: string | null;
+  ranking: HeroStage[];
+  party: number[];
+  partyClearSecs: number | null;
+}
+
+export interface HeroRegionSummary {
+  heroKey: number;
+  dps: number;
+  maxHp: number;
+  bestStage: number | null;
+  bestStageNamePt: string | null;
+  bestStageLevel: number | null;
+  bestStageDifficulty: string | null;
+}
+
+export interface RegionReport {
+  useSuggested: boolean;
+  partySize: number;
+  heroes: HeroRegionSummary[];
+  stages: StageEval[];
+}
+
 export const api = {
   status: () => invoke<AppStatus>("app_status"),
   importSave: (path: string | null, password: string | null) =>
@@ -219,6 +263,7 @@ export const api = {
     invoke<AutoResponse>("auto_configure", { stageLevel, includeTrading }),
   refreshPrices: (currency: number) => invoke<number>("refresh_prices", { currency }),
   marketReport: () => invoke<MarketReport>("market_report"),
+  regionReport: (useSuggested: boolean) => invoke<RegionReport>("region_report", { useSuggested }),
 };
 
 export function errMsg(e: unknown): string {
