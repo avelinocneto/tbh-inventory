@@ -6,14 +6,18 @@ import Inventory from "./pages/Inventory";
 import Optimizer from "./pages/Optimizer";
 import Analysis from "./pages/Analysis";
 import Builds from "./pages/Builds";
+import Auto from "./pages/Auto";
+import Market from "./pages/Market";
 
-type Tab = "home" | "inventory" | "optimizer" | "analysis" | "builds";
+type Tab = "home" | "auto" | "inventory" | "optimizer" | "analysis" | "market" | "builds";
 
 const TABS: [Tab, string][] = [
   ["home", "Início"],
+  ["auto", "Configurador automático"],
   ["inventory", "Inventário"],
-  ["optimizer", "Otimizador"],
+  ["optimizer", "Otimizador manual"],
   ["analysis", "Análise de itens"],
+  ["market", "Mercado"],
   ["builds", "Builds salvas"],
 ];
 
@@ -80,6 +84,8 @@ export default function App() {
             notify={notify}
           />
         )}
+        {tab === "auto" && <Auto heroes={heroes} notify={notify} />}
+        {tab === "market" && <Market heroes={heroes} hasItems={items.length > 0} notify={notify} />}
         {tab === "builds" && <Builds heroes={heroes} notify={notify} />}
       </main>
       {toast && (

@@ -1,5 +1,6 @@
 mod db;
 mod gamedata;
+mod market;
 mod optimizer;
 mod save;
 mod service;
@@ -13,8 +14,8 @@ use tauri::{Manager, State};
 
 use optimizer::Goal;
 use service::{
-    AppStatus, BuildView, HeroView, ImportInfo, ItemAdvice, ItemView, OptimizeRequest, OptimizeResponse, Res,
-    SavedBuild,
+    AppStatus, AutoResponse, BuildView, HeroView, ImportInfo, ItemAdvice, ItemView, MarketReport, OptimizeRequest,
+    OptimizeResponse, Res, SavedBuild,
 };
 
 pub struct AppState {
@@ -93,6 +94,26 @@ fn delete_build(state: State<'_, AppState>, id: i64) -> Res<()> {
 }
 
 #[tauri::command]
+async fn auto_configure(state: State<'_, AppState>, stage_level: f64, include_trading: bool) -> Res<AutoResponse> {
+    service::auto_configure(&*state.conn()?, stage_level, include_trading)
+}
+
+#[tauri::command]
+async fn refresh_prices(state: State<'_, AppState>, currency: i64) -> Res<usize> {
+    let keys = service::marketable_keys(&*state.conn()?)?;
+    if keys.is_empty() {
+        return Ok(0);
+    }
+    let prices = market::fetch_prices(&keys, currency).await?;
+    service::store_prices(&mut *state.conn()?, currency, &prices)
+}
+
+#[tauri::command]
+fn market_report(state: State<'_, AppState>) -> Res<MarketReport> {
+    service::market_report(&*state.conn()?)
+}
+
+#[tauri::command]
 fn list_grades() -> Vec<&'static str> {
     service::grades()
 }
@@ -101,6 +122,7 @@ fn list_grades() -> Vec<&'static str> {
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_opener::init())
         .setup(|app| {
             let dir = app.path().app_data_dir()?;
             std::fs::create_dir_all(&dir)?;
@@ -123,6 +145,9 @@ pub fn run() {
             list_builds,
             delete_build,
             list_grades,
+            auto_configure,
+            refresh_prices,
+            market_report,
         ])
         .run(tauri::generate_context!())
         .expect("erro ao iniciar o aplicativo");

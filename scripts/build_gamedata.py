@@ -23,7 +23,7 @@ def main(src):
     items = [
         {"id": i["id"], "name": i18n(i.get("name")), "grade": i.get("grade"),
          "type": i.get("type"), "gear": i.get("gear"), "level": i.get("level"),
-         "icon": i.get("icon"), "affix": i.get("affix")}
+         "icon": i.get("icon"), "affix": i.get("affix"), "marketable": bool(i.get("marketable"))}
         for i in load("items.json") if i.get("type") == "GEAR"
     ]
     gear_ids = {str(i["id"]) for i in items}

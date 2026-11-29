@@ -7,6 +7,12 @@ calcula as **melhores combinações de equipamentos** para cada herói. Tudo rod
 
 - **Importação direta do save** (`%USERPROFILE%\AppData\LocalLow\TesseractStudio\TaskbarHero\SaveFile_Live.es3`).
   O arquivo é decriptado localmente (Easy Save 3: AES-128-CBC + PBKDF2-SHA1) e nunca é modificado.
+- **Configurador automático**: define sozinho o papel de cada herói pela classe (Knight = tanque, Priest = suporte,
+  Slayer = lutador, Ranger/Hunter/Sorcerer = dano) e distribui os itens entre **todos os heróis ao mesmo tempo**, sem
+  repetir item. Também mostra quais stats mais rendem para cada herói (para escolher encantamentos e gemas).
+- **Mercado da Steam**: preço (menor oferta e mediana) de cada item negociável do inventário, valor total, item mais
+  valioso e quanto dá para vender sem perder nada (itens descartáveis). Os preços vêm da taskbarhero.wiki, que
+  acompanha o Mercado da Steam, e cada item abre a busca correspondente no mercado.
 - **Inventário**: busca, filtros por tipo, raridade e local; stats base, inerentes e encantamentos;
   cadeado para proteger itens; notas.
 - **Otimizador de build** por herói, com os objetivos:

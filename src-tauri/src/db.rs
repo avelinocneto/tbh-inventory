@@ -101,7 +101,19 @@ CREATE TABLE builds (
     build_json TEXT NOT NULL,
     created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
 );
-"#];
+"#,
+    r#"
+ALTER TABLE g_items ADD COLUMN marketable INTEGER NOT NULL DEFAULT 0;
+-- Preços do Mercado da Steam (via taskbarhero.wiki), por tipo de item
+CREATE TABLE market_prices (
+    item_key INTEGER PRIMARY KEY,
+    currency INTEGER NOT NULL,
+    lowest_cents INTEGER,
+    median_cents INTEGER,
+    fetched_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
+);
+"#,
+];
 
 pub fn open(path: &Path) -> rusqlite::Result<Connection> {
     let conn = Connection::open(path)?;

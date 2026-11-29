@@ -26,6 +26,14 @@ criado: 2026-11-24
 - Poda de itens dominados → descida coordenada (gulosa) → beam search com preenchimento guloso dos slots restantes.
 - Testado contra força bruta; ~30 ms para 160 itens.
 
+## Configurador automático e mercado (2026-11-29)
+- Papel por classe → objetivo Equilibrado com peso de DPS: Knight 0.35 (tanque), Priest 0.5, Slayer 0.7, Ranger/Hunter/Sorcerer 0.85.
+- Distribuição conjunta: heróis reotimizados em rodadas com os itens que os outros não usam, até estabilizar.
+- Achado: no DPS puro, Chance crítica é o stat que mais rende em todas as classes (+16% a +35% por +5%).
+- Mercado da Steam: appid 3678970; nome no mercado = "Nome (Raridade) X" (letra de variante, regra desconhecida).
+  - `priceoverview` precisa do nome exato → preços em lote via `https://taskbarhero.wiki/market/prices?cur=7&keys=...` (7 = BRL).
+  - Só 820 de 5.760 equipamentos são `marketable`.
+
 ## Pendências / ideias
 - Validar com um save real (só testado com save sintético).
 - Mods únicos e bônus por tipo de dano ainda fora do cálculo.

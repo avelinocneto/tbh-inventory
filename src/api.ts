@@ -40,6 +40,7 @@ export interface ItemView {
   level: number;
   icon: string | null;
   uniqueMod: string | null;
+  marketable: boolean;
   location: "equipped" | "inventory" | "stash" | "trading" | "other";
   heroKey: number | null;
   slot: number | null;
@@ -145,6 +146,54 @@ export interface SavedBuild {
   createdAt: string;
 }
 
+export interface StatGain {
+  label: string;
+  gainPct: number;
+}
+
+export interface AutoHero {
+  heroKey: number;
+  role: string;
+  reason: string;
+  goal: Goal;
+  current: BuildView;
+  suggested: BuildView;
+  priorities: StatGain[];
+}
+
+export interface AutoResponse {
+  heroes: AutoHero[];
+  rounds: number;
+}
+
+export interface MarketItem {
+  uid: string;
+  itemKey: number;
+  nameEn: string;
+  namePt: string;
+  grade: string;
+  gear: string;
+  level: number;
+  location: ItemView["location"];
+  heroKey: number | null;
+  locked: boolean;
+  marketable: boolean;
+  lowestCents: number | null;
+  medianCents: number | null;
+  discardable: boolean;
+  steamUrl: string;
+}
+
+export interface MarketReport {
+  currency: number | null;
+  fetchedAt: string | null;
+  totalCents: number;
+  discardableCents: number;
+  pricedItems: number;
+  marketableItems: number;
+  items: MarketItem[];
+}
+
 export const api = {
   status: () => invoke<AppStatus>("app_status"),
   importSave: (path: string | null, password: string | null) =>
@@ -166,6 +215,10 @@ export const api = {
     invoke<number>("save_build", { name, heroKey, objective, build }),
   builds: () => invoke<SavedBuild[]>("list_builds"),
   deleteBuild: (id: number) => invoke<void>("delete_build", { id }),
+  autoConfigure: (stageLevel: number, includeTrading: boolean) =>
+    invoke<AutoResponse>("auto_configure", { stageLevel, includeTrading }),
+  refreshPrices: (currency: number) => invoke<number>("refresh_prices", { currency }),
+  marketReport: () => invoke<MarketReport>("market_report"),
 };
 
 export function errMsg(e: unknown): string {

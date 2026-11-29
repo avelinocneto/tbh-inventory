@@ -160,3 +160,12 @@ export const LOCATION_LABELS: Record<string, string> = {
   trading: "Navio de troca",
   other: "Outro",
 };
+
+/** Códigos de moeda da Steam. */
+export const CURRENCIES: Record<number, string> = { 7: "BRL", 1: "USD", 3: "EUR" };
+
+export function fmtMoney(cents: number | null | undefined, currency: number | null | undefined): string {
+  if (cents == null) return "—";
+  const code = CURRENCIES[currency ?? 7] ?? "BRL";
+  return (cents / 100).toLocaleString("pt-BR", { style: "currency", currency: code });
+}

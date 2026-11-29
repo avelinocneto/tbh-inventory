@@ -123,8 +123,8 @@ pub fn ingest(conn: &mut Connection, raw: &RawGameData, source: &str) -> rusqlit
     let mut count = 0;
     {
         let mut ins_item = tx.prepare(
-            "INSERT INTO g_items(id, name_en, name_pt, grade, grade_rank, gear, level, icon, affix, unique_mod)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            "INSERT INTO g_items(id, name_en, name_pt, grade, grade_rank, gear, level, icon, affix, unique_mod, marketable)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
         )?;
         let mut ins_mod =
             tx.prepare("INSERT INTO g_item_mods(item_id, src, stat, mod, raw) VALUES (?1, ?2, ?3, ?4, ?5)")?;
@@ -150,6 +150,7 @@ pub fn ingest(conn: &mut Connection, raw: &RawGameData, source: &str) -> rusqlit
                 s(it, "icon"),
                 s(it, "affix"),
                 unique,
+                it.get("marketable").and_then(|m| m.as_bool()).unwrap_or(false),
             ])?;
             count += 1;
 
@@ -236,13 +237,14 @@ pub fn ingest(conn: &mut Connection, raw: &RawGameData, source: &str) -> rusqlit
     }
     db::set_meta(&tx, "game_data_source", source)?;
     db::set_meta(&tx, "game_data_items", &count.to_string())?;
+    db::set_meta(&tx, "game_data_schema", "2")?;
     tx.commit()?;
     Ok(count)
 }
 
 /// Garante que o catálogo existe (na primeira execução usa o snapshot).
 pub fn ensure_loaded(conn: &mut Connection) -> Result<(), String> {
-    if db::get_meta(conn, "game_data_source").is_some() {
+    if db::get_meta(conn, "game_data_source").is_some() && db::get_meta(conn, "game_data_schema").as_deref() == Some("2") {
         return Ok(());
     }
     let raw = RawGameData::snapshot()?;

@@ -67,6 +67,7 @@ pub struct ItemView {
     pub level: i64,
     pub icon: Option<String>,
     pub unique_mod: Option<String>,
+    pub marketable: bool,
     pub location: String,
     pub hero_key: Option<i64>,
     pub slot: Option<i64>,
@@ -326,7 +327,7 @@ fn load_items(conn: &Connection) -> Res<Vec<ItemData>> {
             "SELECT i.uid, i.item_key, i.location, i.hero_key, i.slot,
                     g.id IS NOT NULL, COALESCE(g.name_en, ''), COALESCE(g.name_pt, ''), COALESCE(g.grade, 'COMMON'),
                     COALESCE(g.grade_rank, 0), COALESCE(g.gear, ''), COALESCE(g.level, 0), g.icon, g.unique_mod,
-                    COALESCE(f.locked, 0), COALESCE(f.note, '')
+                    COALESCE(f.locked, 0), COALESCE(f.note, ''), COALESCE(g.marketable, 0)
              FROM inv_items i
              LEFT JOIN g_items g ON g.id = i.item_key
              LEFT JOIN item_flags f ON f.uid = i.uid
@@ -352,6 +353,7 @@ fn load_items(conn: &Connection) -> Res<Vec<ItemData>> {
                 unique_mod: r.get(13)?,
                 locked: r.get(14)?,
                 note: r.get(15)?,
+                marketable: r.get(16)?,
                 mods: vec![],
             })
         })
@@ -597,6 +599,19 @@ fn make_build(
     }
 }
 
+fn slot_candidates(hero: &HeroData, items: &[ItemData], keep: impl Fn(&ItemData) -> bool) -> Vec<Vec<ItemCand>> {
+    (0..10)
+        .map(|slot| {
+            let Some(gear) = hero.slot_gear(slot) else { return vec![] };
+            items
+                .iter()
+                .filter(|i| i.view.known && i.view.gear == gear && keep(i))
+                .map(|i| ItemCand { id: i.view.uid.clone(), mods: i.mods.clone() })
+                .collect()
+        })
+        .collect()
+}
+
 pub fn optimize(conn: &Connection, req: &OptimizeRequest) -> Res<OptimizeResponse> {
     let heroes = load_heroes(conn)?;
     let hero = heroes.iter().find(|h| h.view.hero_key == req.hero_key).ok_or("Herói não encontrado")?;
@@ -604,18 +619,10 @@ pub fn optimize(conn: &Connection, req: &OptimizeRequest) -> Res<OptimizeRespons
     let by_uid: HashMap<&str, &ItemData> = items.iter().map(|i| (i.view.uid.as_str(), i)).collect();
     let backdrop = hero_backdrop(conn, hero)?;
 
-    let slots: Vec<Vec<ItemCand>> = (0..10)
-        .map(|slot| {
-            let Some(gear) = hero.slot_gear(slot) else { return vec![] };
-            items
-                .iter()
-                .filter(|i| i.view.known && i.view.gear == gear)
-                .filter(|i| req.include_trading || i.view.location != "trading")
-                .filter(|i| req.include_other_heroes || i.view.hero_key.is_none() || i.view.hero_key == Some(hero.view.hero_key))
-                .map(|i| ItemCand { id: i.view.uid.clone(), mods: i.mods.clone() })
-                .collect()
-        })
-        .collect();
+    let slots = slot_candidates(hero, &items, |i| {
+        (req.include_trading || i.view.location != "trading")
+            && (req.include_other_heroes || i.view.hero_key.is_none() || i.view.hero_key == Some(hero.view.hero_key))
+    });
 
     let current = make_build(&hero.view.equipped, hero, &backdrop, &by_uid, &req.goal, None);
     let opts = OptOptions { top_n: req.top_n.unwrap_or(5).clamp(1, 20), ..Default::default() };
@@ -631,6 +638,39 @@ pub fn optimize(conn: &Connection, req: &OptimizeRequest) -> Res<OptimizeRespons
 // Análise de itens: upgrade / manter / descartável
 // ---------------------------------------------------------------------------
 
+/// Para cada item: (quantos itens do mesmo tipo o dominam em todos os stats,
+/// quantos heróis desbloqueados podem usar o tipo). Se o primeiro número for
+/// maior ou igual ao segundo, o item nunca é necessário: é descartável.
+fn discard_info(heroes: &[HeroData], items: &[ItemData]) -> Vec<(usize, usize)> {
+    let any_unlocked = heroes.iter().any(|h| h.view.unlocked);
+    let pool: Vec<&HeroData> = heroes.iter().filter(|h| h.view.unlocked || !any_unlocked).collect();
+    let all = StatSet::all();
+    let accs: Vec<stats::Acc> = items.iter().map(|i| all.acc_from(&i.mods)).collect();
+    let mut by_gear: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (idx, it) in items.iter().enumerate() {
+        by_gear.entry(it.view.gear.as_str()).or_default().push(idx);
+    }
+    items
+        .iter()
+        .enumerate()
+        .map(|(idx, it)| {
+            let v = &it.view;
+            let dominated = by_gear
+                .get(v.gear.as_str())
+                .map(|same| {
+                    same.iter()
+                        .filter(|&&j| j != idx)
+                        .filter(|&&j| v.unique_mod.is_none() || items[j].view.unique_mod == v.unique_mod)
+                        .filter(|&&j| accs[j].dominates(&accs[idx]))
+                        .count()
+                })
+                .unwrap_or(0);
+            let usable = pool.iter().filter(|h| h.accepts(&v.gear).is_some()).count();
+            (dominated, usable)
+        })
+        .collect()
+}
+
 pub fn analyze(conn: &Connection, hero_key: i64, goal: &Goal) -> Res<Vec<ItemAdvice>> {
     let heroes = load_heroes(conn)?;
     let hero = heroes.iter().find(|h| h.view.hero_key == hero_key).ok_or("Herói não encontrado")?;
@@ -640,17 +680,7 @@ pub fn analyze(conn: &Connection, hero_key: i64, goal: &Goal) -> Res<Vec<ItemAdv
     let current_mods = build_mods(&backdrop, &hero.view.equipped, &by_uid);
     let (current_value, _) = optimizer::evaluate(&current_mods, goal);
 
-    // Heróis considerados ao decidir se um item é descartável
-    let any_unlocked = heroes.iter().any(|h| h.view.unlocked);
-    let pool: Vec<&HeroData> = heroes.iter().filter(|h| h.view.unlocked || !any_unlocked).collect();
-
-    // Acumuladores completos (todos os stats) para checar dominância
-    let all = StatSet::all();
-    let accs: Vec<stats::Acc> = items.iter().map(|i| all.acc_from(&i.mods)).collect();
-    let mut by_gear: HashMap<&str, Vec<usize>> = HashMap::new();
-    for (idx, it) in items.iter().enumerate() {
-        by_gear.entry(it.view.gear.as_str()).or_default().push(idx);
-    }
+    let discard = discard_info(&heroes, &items);
 
     let mut out = Vec::with_capacity(items.len());
     for (idx, it) in items.iter().enumerate() {
@@ -665,17 +695,7 @@ pub fn analyze(conn: &Connection, hero_key: i64, goal: &Goal) -> Res<Vec<ItemAdv
             let (val, _) = optimizer::evaluate(&build_mods(&backdrop, &picks, &by_uid), goal);
             (current_value > 0.0).then(|| (val / current_value - 1.0) * 100.0)
         });
-        let dominated_by = by_gear
-            .get(v.gear.as_str())
-            .map(|same| {
-                same.iter()
-                    .filter(|&&j| j != idx)
-                    .filter(|&&j| v.unique_mod.is_none() || items[j].view.unique_mod == v.unique_mod)
-                    .filter(|&&j| accs[j].dominates(&accs[idx]))
-                    .count()
-            })
-            .unwrap_or(0);
-        let usable_heroes = pool.iter().filter(|h| h.accepts(&v.gear).is_some()).count();
+        let (dominated_by, usable_heroes) = discard[idx];
         let verdict = if v.location == "equipped" {
             "equipped"
         } else if v.locked {
@@ -752,6 +772,314 @@ pub fn list_builds(conn: &Connection) -> Res<Vec<SavedBuild>> {
 pub fn delete_build(conn: &Connection, id: i64) -> Res<()> {
     conn.execute("DELETE FROM builds WHERE id = ?1", [id]).map_err(e)?;
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Configurador automático: papel por classe + distribuição de itens entre heróis
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StatGain {
+    pub label: String,
+    pub gain_pct: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutoHero {
+    pub hero_key: i64,
+    pub role: String,
+    pub reason: String,
+    pub goal: Goal,
+    pub current: BuildView,
+    pub suggested: BuildView,
+    /// Ganho no objetivo do herói com um pouco a mais de cada stat
+    pub priorities: Vec<StatGain>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutoResponse {
+    pub heroes: Vec<AutoHero>,
+    pub rounds: usize,
+}
+
+/// Papel, peso do DPS (0 = só sobrevivência, 1 = só dano) e justificativa.
+pub fn class_profile(class: &str) -> (&'static str, f64, &'static str) {
+    match class {
+        "Knight" => (
+            "Tanque",
+            0.35,
+            "Tem a maior vida e armadura base do jogo, além de passivas de bloqueio e redução de dano. É quem segura a linha de frente, então a prioridade é sobreviver sem zerar o dano.",
+        ),
+        "Priest" => (
+            "Suporte",
+            0.5,
+            "Cura e bênçãos só ajudam o time se ele estiver vivo. Equilíbrio entre dano e sobrevivência.",
+        ),
+        "Slayer" => (
+            "Lutador",
+            0.7,
+            "Corpo a corpo com vida razoável e o maior dano crítico base (180%). Foco em dano, com resistência para aguentar o contato.",
+        ),
+        "Ranger" => (
+            "Dano à distância",
+            0.85,
+            "Ataca de longe com a maior velocidade de ataque, mas tem pouca vida. Dano em primeiro lugar, com o mínimo de sobrevivência para estágios altos.",
+        ),
+        "Hunter" => (
+            "Dano à distância",
+            0.85,
+            "Besteiro de alta chance crítica e torretas. Frágil, então o foco é dano com um pouco de sobrevivência.",
+        ),
+        "Sorcerer" => (
+            "Dano em área",
+            0.85,
+            "Magias em área com o maior dano crítico de passiva, mas a menor vida e armadura do jogo. Foco em dano, com o mínimo de proteção.",
+        ),
+        _ => ("Geral", 0.6, "Classe sem perfil definido: equilíbrio entre dano e sobrevivência."),
+    }
+}
+
+fn stat_priorities(mods: &[Mod], goal: &Goal) -> Vec<StatGain> {
+    let (base, _) = optimizer::evaluate(mods, goal);
+    let mut out: Vec<StatGain> = [
+        ("Chance crítica +5%", "CriticalChance", ModKind::Flat, 50.0),
+        ("Dano crítico +50%", "CriticalDamage", ModKind::Flat, 500.0),
+        ("Vel. de ataque +10%", "AttackSpeed", ModKind::Additive, 100.0),
+        ("Dano de ataque +10%", "AttackDamage", ModKind::Additive, 100.0),
+        ("Vida máx. +10%", "MaxHp", ModKind::Additive, 100.0),
+        ("Armadura +10%", "Armor", ModKind::Additive, 100.0),
+    ]
+    .iter()
+    .filter_map(|(label, stat, kind, raw)| {
+        let mut m = mods.to_vec();
+        m.push(Mod::new(stat, *kind, *raw)?);
+        let (v, _) = optimizer::evaluate(&m, goal);
+        Some(StatGain { label: label.to_string(), gain_pct: if base > 0.0 { (v / base - 1.0) * 100.0 } else { 0.0 } })
+    })
+    .collect();
+    out.sort_by(|a, b| b.gain_pct.total_cmp(&a.gain_pct));
+    out
+}
+
+pub fn auto_configure(conn: &Connection, stage_level: f64, include_trading: bool) -> Res<AutoResponse> {
+    let heroes = load_heroes(conn)?;
+    let active: Vec<&HeroData> = heroes.iter().filter(|h| h.view.unlocked).collect();
+    if active.is_empty() {
+        return Err("Nenhum herói desbloqueado. Importe o save primeiro.".into());
+    }
+    let items = load_items(conn)?;
+    let by_uid: HashMap<&str, &ItemData> = items.iter().map(|i| (i.view.uid.as_str(), i)).collect();
+    let n = active.len();
+    let mut backdrops = Vec::with_capacity(n);
+    let mut goals = Vec::with_capacity(n);
+    for h in &active {
+        backdrops.push(hero_backdrop(conn, h)?);
+        let (_, w, _) = class_profile(&h.view.class);
+        goals.push(Goal { objective: optimizer::Objective::Balanced { dps_weight: w }, stage_level, min_ehp: None });
+    }
+    // Quem depende mais de dano escolhe primeiro na 1ª rodada; depois cada
+    // herói é reotimizado com os itens que os outros não estão usando, até estabilizar.
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by(|a, b| class_profile(&active[*b].view.class).1.total_cmp(&class_profile(&active[*a].view.class).1));
+    let mut assign: Vec<Vec<Option<String>>> = vec![vec![None; 10]; n];
+    let opts = OptOptions { top_n: 1, ..Default::default() };
+    let mut rounds = 0;
+    for _ in 0..5 {
+        rounds += 1;
+        let mut changed = false;
+        for &i in &order {
+            let taken: HashSet<String> = assign
+                .iter()
+                .enumerate()
+                .filter(|(j, _)| *j != i)
+                .flat_map(|(_, a)| a.iter().flatten().cloned())
+                .collect();
+            let slots = slot_candidates(active[i], &items, |it| {
+                !taken.contains(&it.view.uid) && (include_trading || it.view.location != "trading")
+            });
+            let (found, _) = optimizer::optimize(&backdrops[i], &slots, &goals[i], &opts);
+            let picks = found.into_iter().next().map(|b| b.picks).unwrap_or_else(|| vec![None; 10]);
+            if picks != assign[i] {
+                assign[i] = picks;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    let mut out = Vec::with_capacity(n);
+    for (i, h) in active.iter().enumerate() {
+        let (role, _, reason) = class_profile(&h.view.class);
+        let current = make_build(&h.view.equipped, h, &backdrops[i], &by_uid, &goals[i], None);
+        let suggested = make_build(&assign[i], h, &backdrops[i], &by_uid, &goals[i], Some(current.value));
+        let priorities = stat_priorities(&build_mods(&backdrops[i], &assign[i], &by_uid), &goals[i]);
+        out.push(AutoHero {
+            hero_key: h.view.hero_key,
+            role: role.into(),
+            reason: reason.into(),
+            goal: goals[i].clone(),
+            current,
+            suggested,
+            priorities,
+        });
+    }
+    Ok(AutoResponse { heroes: out, rounds })
+}
+
+// ---------------------------------------------------------------------------
+// Mercado da Steam
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MarketItem {
+    pub uid: String,
+    pub item_key: i64,
+    pub name_en: String,
+    pub name_pt: String,
+    pub grade: String,
+    pub gear: String,
+    pub level: i64,
+    pub location: String,
+    pub hero_key: Option<i64>,
+    pub locked: bool,
+    pub marketable: bool,
+    pub lowest_cents: Option<i64>,
+    pub median_cents: Option<i64>,
+    pub discardable: bool,
+    pub steam_url: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MarketReport {
+    pub currency: Option<i64>,
+    pub fetched_at: Option<String>,
+    pub total_cents: i64,
+    pub discardable_cents: i64,
+    pub priced_items: usize,
+    pub marketable_items: usize,
+    pub items: Vec<MarketItem>,
+}
+
+fn title_case(grade: &str) -> String {
+    let mut c = grade.chars();
+    match c.next() {
+        Some(f) => f.to_uppercase().collect::<String>() + &c.as_str().to_lowercase(),
+        None => String::new(),
+    }
+}
+
+fn url_encode(s: &str) -> String {
+    s.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
+/// Link de busca no Mercado da Steam. No mercado, o nome segue o formato
+/// "Nome (Raridade) X", em que X é uma letra de variante.
+pub fn steam_search_url(name_en: &str, grade: &str) -> String {
+    format!(
+        "https://steamcommunity.com/market/search?appid={}&q={}",
+        crate::market::STEAM_APP_ID,
+        url_encode(&format!("\"{} ({})\"", name_en, title_case(grade)))
+    )
+}
+
+/// Tipos de item do inventário que podem ser negociados (para buscar preço).
+pub fn marketable_keys(conn: &Connection) -> Res<Vec<i64>> {
+    let mut st = conn
+        .prepare("SELECT DISTINCT i.item_key FROM inv_items i JOIN g_items g ON g.id = i.item_key WHERE g.marketable = 1")
+        .map_err(e)?;
+    let rows = st.query_map([], |r| r.get(0)).map_err(e)?;
+    Ok(rows.filter_map(Result::ok).collect())
+}
+
+pub fn store_prices(conn: &mut Connection, currency: i64, prices: &[crate::market::Price]) -> Res<usize> {
+    let tx = conn.transaction().map_err(e)?;
+    {
+        let mut st = tx
+            .prepare(
+                "INSERT INTO market_prices(item_key, currency, lowest_cents, median_cents, fetched_at)
+                 VALUES (?1, ?2, ?3, ?4, datetime('now', 'localtime'))
+                 ON CONFLICT(item_key) DO UPDATE SET currency = excluded.currency, lowest_cents = excluded.lowest_cents,
+                     median_cents = excluded.median_cents, fetched_at = excluded.fetched_at",
+            )
+            .map_err(e)?;
+        for p in prices {
+            st.execute(params![p.item_key, currency, p.lowest_cents, p.median_cents]).map_err(e)?;
+        }
+    }
+    tx.commit().map_err(e)?;
+    Ok(prices.len())
+}
+
+pub fn market_report(conn: &Connection) -> Res<MarketReport> {
+    let heroes = load_heroes(conn)?;
+    let items = load_items(conn)?;
+    let discard = discard_info(&heroes, &items);
+    let mut prices: HashMap<i64, (i64, Option<i64>, Option<i64>, String)> = HashMap::new();
+    {
+        let mut st = conn.prepare("SELECT item_key, currency, lowest_cents, median_cents, fetched_at FROM market_prices").map_err(e)?;
+        let rows = st
+            .query_map([], |r| Ok((r.get::<_, i64>(0)?, (r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))))
+            .map_err(e)?;
+        for row in rows {
+            let (k, v) = row.map_err(e)?;
+            prices.insert(k, v);
+        }
+    }
+    let mut out = Vec::new();
+    let (mut currency, mut fetched_at) = (None, None::<String>);
+    for (idx, it) in items.iter().enumerate() {
+        let v = &it.view;
+        let price = prices.get(&v.item_key);
+        if !v.marketable && price.is_none() {
+            continue;
+        }
+        if let Some((c, _, _, f)) = price {
+            currency = Some(*c);
+            if fetched_at.as_deref().map(|x| f.as_str() > x).unwrap_or(true) {
+                fetched_at = Some(f.clone());
+            }
+        }
+        let (dom, usable) = discard[idx];
+        out.push(MarketItem {
+            uid: v.uid.clone(),
+            item_key: v.item_key,
+            name_en: v.name_en.clone(),
+            name_pt: v.name_pt.clone(),
+            grade: v.grade.clone(),
+            gear: v.gear.clone(),
+            level: v.level,
+            location: v.location.clone(),
+            hero_key: v.hero_key,
+            locked: v.locked,
+            marketable: v.marketable,
+            lowest_cents: price.and_then(|p| p.1),
+            median_cents: price.and_then(|p| p.2),
+            discardable: v.location != "equipped" && !v.locked && usable > 0 && dom >= usable,
+            steam_url: steam_search_url(&v.name_en, &v.grade),
+        });
+    }
+    let value = |m: &MarketItem| m.lowest_cents.or(m.median_cents).unwrap_or(0);
+    out.sort_by(|a, b| value(b).cmp(&value(a)).then(b.grade.cmp(&a.grade)));
+    Ok(MarketReport {
+        currency,
+        fetched_at,
+        total_cents: out.iter().map(value).sum(),
+        discardable_cents: out.iter().filter(|m| m.discardable).map(value).sum(),
+        priced_items: out.iter().filter(|m| m.lowest_cents.is_some() || m.median_cents.is_some()).count(),
+        marketable_items: out.iter().filter(|m| m.marketable).count(),
+        items: out,
+    })
 }
 
 pub fn grades() -> Vec<&'static str> {
@@ -846,6 +1174,21 @@ mod tests {
         let inv = inventory(&conn).unwrap();
         assert!(inv.iter().find(|i| i.uid == weak_sword).unwrap().locked);
 
+        let auto = auto_configure(&conn, 50.0, false).unwrap();
+        assert_eq!(auto.heroes.len(), 1);
+        assert_eq!(auto.heroes[0].role, "Tanque");
+        assert!(auto.heroes[0].suggested.value >= auto.heroes[0].current.value - 1e-9);
+        assert!(!auto.heroes[0].priorities.is_empty());
+
+        // Mercado: preços fictícios para um item do inventário
+        let key = inv.iter().find(|i| i.uid == weak_sword).unwrap().item_key;
+        conn.execute("UPDATE g_items SET marketable = 1 WHERE id = ?1", [key]).unwrap();
+        store_prices(&mut conn, 7, &[crate::market::Price { item_key: key, lowest_cents: Some(1234), median_cents: Some(1100) }]).unwrap();
+        let rep = market_report(&conn).unwrap();
+        assert_eq!(rep.total_cents, 1234);
+        assert_eq!(rep.items[0].item_key, key);
+        assert!(rep.items[0].steam_url.contains("appid=3678970"));
+
         let id = save_build(&conn, "DPS", 101, "dps", best).unwrap();
         assert_eq!(list_builds(&conn).unwrap()[0].id, id);
         delete_build(&conn, id).unwrap();
@@ -926,6 +1269,21 @@ mod demo_dump {
         w("optimize", serde_json::to_value(optimize(&conn, &req).unwrap()).unwrap());
         eprintln!("optimize took {:?}", t.elapsed());
         w("analyze", serde_json::to_value(analyze(&conn, 101, &goal).unwrap()).unwrap());
+        w("auto", serde_json::to_value(auto_configure(&conn, 50.0, false).unwrap()).unwrap());
+        // Preços reais (opcional): JSON da API de preços salvo em TBH_PRICES_JSON
+        let keys = marketable_keys(&conn).unwrap();
+        std::fs::write(format!("{dir}/keys.txt"), keys.iter().map(|k| k.to_string()).collect::<Vec<_>>().join(",")).unwrap();
+        if let Ok(p) = std::env::var("TBH_PRICES_JSON") {
+            let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap();
+            let prices: Vec<crate::market::Price> = v["prices"]
+                .as_object()
+                .unwrap()
+                .iter()
+                .map(|(k, p)| crate::market::Price { item_key: k.parse().unwrap(), lowest_cents: p["lowestCents"].as_i64(), median_cents: p["medianCents"].as_i64() })
+                .collect();
+            store_prices(&mut conn, 7, &prices).unwrap();
+        }
+        w("market", serde_json::to_value(market_report(&conn).unwrap()).unwrap());
     }
 }
 
