@@ -928,3 +928,89 @@ mod demo_dump {
         w("analyze", serde_json::to_value(analyze(&conn, 101, &goal).unwrap()).unwrap());
     }
 }
+
+#[cfg(test)]
+mod class_report {
+    use super::*;
+    use crate::optimizer::Objective;
+
+    /// Melhor build teórica por classe com o catálogo inteiro (até Celestial)
+    /// e valor marginal de cada stat. Uso:
+    /// TBH_HEROES_JSON=.../heroes.json cargo test --release class_report -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn report() {
+        let raw: Vec<serde_json::Value> =
+            serde_json::from_str(&std::fs::read_to_string(std::env::var("TBH_HEROES_JSON").unwrap()).unwrap()).unwrap();
+        let mut conn = crate::db::open_in_memory().unwrap();
+        crate::gamedata::ensure_loaded(&mut conn).unwrap();
+        let mut st = conn.prepare("SELECT id, gear, name_en, grade, level FROM g_items WHERE grade_rank <= 7").unwrap();
+        let cat: Vec<(i64, String, String, String, i64)> =
+            st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))).unwrap().filter_map(Result::ok).collect();
+        drop(st);
+        let mut mods_of: HashMap<i64, Vec<Mod>> = HashMap::new();
+        let mut st = conn.prepare("SELECT item_id, stat, mod, raw FROM g_item_mods").unwrap();
+        for r in st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, f64>(3)?))).unwrap() {
+            let (id, s, m, raw) = r.unwrap();
+            if let Some(md) = Mod::new(&s, ModKind::parse(&m), raw) {
+                mods_of.entry(id).or_default().push(md);
+            }
+        }
+        let slots_names = ["main", "sub", "HELMET", "ARMOR", "GLOVES", "BOOTS", "AMULET", "EARING", "RING", "BRACER"];
+        for h in &raw {
+            let class = h["ClassType"].as_str().unwrap();
+            let mut bd: Vec<Mod> = ["AttackDamage", "AttackSpeed", "CriticalChance", "CriticalDamage", "MaxHp", "Armor", "MovementSpeed", "CastSpeed"]
+                .iter()
+                .filter_map(|s| Mod::new(s, ModKind::Flat, h[*s].as_f64().unwrap_or(0.0)))
+                .collect();
+            let mut pts = 0;
+            for a in h["attributes"].as_array().unwrap() {
+                let p = &a["passive"];
+                let (Some(stat), Some(v)) = (p["stat"].as_str(), p["value"].as_str()) else { continue };
+                let lv = a["maxLevel"].as_f64().unwrap_or(0.0);
+                pts += lv as i64;
+                let key = a["key"].as_i64().unwrap();
+                let (m, val): (String, f64) = conn
+                    .query_row("SELECT mod, value FROM g_passives WHERE key=?1", [key], |r| Ok((r.get::<_, Option<String>>(0)?.unwrap_or_default(), r.get(1)?)))
+                    .unwrap_or_default();
+                let _ = v;
+                if let Some(md) = Mod::new(stat, ModKind::parse(&m), val * lv) {
+                    bd.push(md);
+                }
+            }
+            let main = h["MainWeaponGearType"].as_str().unwrap();
+            let sub = h["SubWeaponGearType"].as_str().unwrap();
+            let slots: Vec<Vec<ItemCand>> = slots_names
+                .iter()
+                .map(|s| {
+                    let g = match *s { "main" => main, "sub" => sub, x => x };
+                    cat.iter().filter(|c| c.1 == g).map(|c| ItemCand { id: c.0.to_string(), mods: mods_of.get(&c.0).cloned().unwrap_or_default() }).collect()
+                })
+                .collect();
+            let goal = Goal { objective: Objective::Dps, stage_level: 80.0, min_ehp: None };
+            let (b, _) = optimizer::optimize(&bd, &slots, &goal, &OptOptions { top_n: 1, beam_width: 3000, per_slot_limit: 40 });
+            let mut mods = bd.clone();
+            println!("\n=== {class} (base AD {} AS {} CC {} CD {}; pontos de passiva p/ maximizar: {pts})", h["AttackDamage"], h["AttackSpeed"], h["CriticalChance"], h["CriticalDamage"]);
+            for (i, p) in b[0].picks.iter().enumerate() {
+                let id: i64 = p.as_ref().unwrap().parse().unwrap();
+                let c = cat.iter().find(|c| c.0 == id).unwrap();
+                println!("  {:<7} {} [{} nv{}]", slots_names[i], c.2, c.3, c.4);
+                mods.extend(mods_of[&id].iter().copied());
+            }
+            let s = stats::summarize(&mods, 80.0);
+            println!("  DPS {:.0} | AD {:.0} AS {:.2} CC {:.1}% CD {:.0}% | HP {:.0} Armor {:.0} EHP {:.0}", s.dps, s.attack_damage, s.attack_speed, s.crit_chance * 100.0, s.crit_damage * 100.0, s.max_hp, s.armor, s.ehp);
+            let base = s.dps;
+            for (label, stat, kind, raw) in [
+                ("+10% Dano (aditivo)", "AttackDamage", ModKind::Additive, 100.0),
+                ("+10% Vel. ataque (aditivo)", "AttackSpeed", ModKind::Additive, 100.0),
+                ("+5% Chance crítica", "CriticalChance", ModKind::Flat, 50.0),
+                ("+50% Dano crítico", "CriticalDamage", ModKind::Flat, 500.0),
+                ("+100 Dano flat", "AttackDamage", ModKind::Flat, 100.0),
+            ] {
+                let mut m2 = mods.clone();
+                m2.push(Mod::new(stat, kind, raw).unwrap());
+                println!("    {label:<28} {:+.2}% DPS", (stats::summarize(&m2, 80.0).dps / base - 1.0) * 100.0);
+            }
+        }
+    }
+}
