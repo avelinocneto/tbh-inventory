@@ -238,6 +238,40 @@ export interface RegionReport {
   stages: StageEval[];
 }
 
+export interface SkillNodeView {
+  key: number;
+  active: boolean;
+  namePt: string;
+  nameEn: string;
+  detail: string;
+  category: "dano" | "buff" | "sobrevivencia" | "utilidade" | null;
+  tier: number;
+  groupReq: number;
+  maxLevel: number;
+  currentLevel: number;
+  recommendedLevel: number;
+  equippedRecommended: boolean;
+}
+
+export interface SkillEvaluation {
+  score: number;
+  dps: number;
+  ehp: number;
+  equipped: number[];
+}
+
+export interface SkillPlan {
+  heroKey: number;
+  role: string;
+  budget: number;
+  currentPoints: number;
+  slots: number;
+  nodes: SkillNodeView[];
+  current: SkillEvaluation;
+  recommended: SkillEvaluation;
+  deltaPct: number;
+}
+
 export const api = {
   status: () => invoke<AppStatus>("app_status"),
   importSave: (path: string | null, password: string | null) =>
@@ -263,6 +297,8 @@ export const api = {
     invoke<AutoResponse>("auto_configure", { stageLevel, includeTrading }),
   refreshPrices: (currency: number) => invoke<number>("refresh_prices", { currency }),
   marketReport: () => invoke<MarketReport>("market_report"),
+  skillPlan: (heroKey: number, budget: number | null, slots: number | null, useSuggested: boolean) =>
+    invoke<SkillPlan>("skill_plan", { heroKey, budget, slots, useSuggested }),
   regionReport: (useSuggested: boolean) => invoke<RegionReport>("region_report", { useSuggested }),
 };
 

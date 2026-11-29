@@ -9,12 +9,14 @@ import Builds from "./pages/Builds";
 import Auto from "./pages/Auto";
 import Market from "./pages/Market";
 import Regions from "./pages/Regions";
+import Skills from "./pages/Skills";
 
-type Tab = "home" | "auto" | "regions" | "inventory" | "optimizer" | "analysis" | "market" | "builds";
+type Tab = "home" | "auto" | "skills" | "regions" | "inventory" | "optimizer" | "analysis" | "market" | "builds";
 
 const TABS: [Tab, string][] = [
   ["home", "Início"],
   ["auto", "Configurador automático"],
+  ["skills", "Habilidades"],
   ["regions", "Regiões"],
   ["inventory", "Inventário"],
   ["optimizer", "Otimizador manual"],
@@ -87,6 +89,7 @@ export default function App() {
           />
         )}
         {tab === "auto" && <Auto heroes={heroes} notify={notify} />}
+        {tab === "skills" && <Skills heroes={heroes} hasItems={items.length > 0} notify={notify} />}
         {tab === "regions" && <Regions heroes={heroes} hasItems={items.length > 0} notify={notify} />}
         {tab === "market" && <Market heroes={heroes} hasItems={items.length > 0} notify={notify} />}
         {tab === "builds" && <Builds heroes={heroes} notify={notify} />}

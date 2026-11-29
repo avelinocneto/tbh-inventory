@@ -5,6 +5,7 @@ mod optimizer;
 mod regions;
 mod save;
 mod service;
+mod skills;
 mod stats;
 
 use std::path::PathBuf;
@@ -15,7 +16,7 @@ use tauri::{Manager, State};
 
 use optimizer::Goal;
 use service::{
-    AppStatus, AutoResponse, BuildView, HeroView, ImportInfo, ItemAdvice, ItemView, MarketReport, OptimizeRequest, RegionReport,
+    AppStatus, AutoResponse, BuildView, HeroView, ImportInfo, ItemAdvice, ItemView, MarketReport, OptimizeRequest, RegionReport, SkillPlan,
     OptimizeResponse, Res, SavedBuild,
 };
 
@@ -120,6 +121,17 @@ async fn region_report(state: State<'_, AppState>, use_suggested: bool) -> Res<R
 }
 
 #[tauri::command]
+async fn skill_plan(
+    state: State<'_, AppState>,
+    hero_key: i64,
+    budget: Option<i64>,
+    slots: Option<usize>,
+    use_suggested: bool,
+) -> Res<SkillPlan> {
+    service::skill_plan(&*state.conn()?, hero_key, budget, slots, use_suggested)
+}
+
+#[tauri::command]
 fn list_grades() -> Vec<&'static str> {
     service::grades()
 }
@@ -155,6 +167,7 @@ pub fn run() {
             refresh_prices,
             market_report,
             region_report,
+            skill_plan,
         ])
         .run(tauri::generate_context!())
         .expect("erro ao iniciar o aplicativo");

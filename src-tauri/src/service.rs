@@ -472,6 +472,10 @@ fn load_heroes(conn: &Connection) -> Res<Vec<HeroData>> {
 
 /// Mods fora dos itens: base do herói, passivas da árvore e runas da conta.
 fn hero_backdrop(conn: &Connection, hero: &HeroData) -> Res<Vec<Mod>> {
+    hero_backdrop_opt(conn, hero, true)
+}
+
+fn hero_backdrop_opt(conn: &Connection, hero: &HeroData, with_passives: bool) -> Res<Vec<Mod>> {
     let mut mods = Vec::new();
     for (stat, v) in &hero.base {
         if let Some(m) = Mod::new(stat, ModKind::Flat, v.as_f64().unwrap_or(0.0)) {
@@ -484,7 +488,7 @@ fn hero_backdrop(conn: &Connection, hero: &HeroData) -> Res<Vec<Mod>> {
         rows.filter_map(Result::ok).collect()
     };
     let mut st = conn.prepare("SELECT stat, mod, value FROM g_passives WHERE key = ?1").map_err(e)?;
-    for key in &hero.attribute_keys {
+    for key in hero.attribute_keys.iter().filter(|_| with_passives) {
         let lvl = levels.get(key).copied().unwrap_or(0);
         if lvl <= 0 {
             continue;
@@ -1248,6 +1252,179 @@ pub fn region_report(conn: &Connection, use_suggested: bool) -> Res<RegionReport
     Ok(RegionReport { use_suggested, party_size: size, heroes, stages })
 }
 
+// ---------------------------------------------------------------------------
+// Habilidades: distribuição recomendada de pontos e ativas para as vagas
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillNodeView {
+    pub key: i64,
+    pub active: bool,
+    pub name_pt: String,
+    pub name_en: String,
+    pub detail: String,
+    pub category: Option<crate::skills::Category>,
+    pub tier: i64,
+    pub group_req: i64,
+    pub max_level: i64,
+    pub current_level: i64,
+    pub recommended_level: i64,
+    pub equipped_recommended: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillPlan {
+    pub hero_key: i64,
+    pub role: String,
+    pub budget: i64,
+    pub current_points: i64,
+    pub slots: usize,
+    pub nodes: Vec<SkillNodeView>,
+    pub current: crate::skills::Evaluation,
+    pub recommended: crate::skills::Evaluation,
+    pub delta_pct: f64,
+}
+
+fn skill_slots(conn: &Connection) -> Res<usize> {
+    let extra: i64 = conn
+        .query_row(
+            "SELECT COALESCE(SUM(a.level), 0) FROM acc_runes a JOIN g_runes g ON g.key = a.key WHERE g.stat = 'UnlockSkillSlotCount'",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(e)?;
+    Ok(2 + extra.max(0) as usize)
+}
+
+pub fn skill_plan(conn: &Connection, hero_key: i64, budget: Option<i64>, slots: Option<usize>, use_suggested: bool) -> Res<SkillPlan> {
+    use crate::skills::{NodeKind, Planner, SkillDef, TreeNode};
+    let heroes = load_heroes(conn)?;
+    let hero = heroes.iter().find(|h| h.view.hero_key == hero_key).ok_or("Herói não encontrado")?;
+    let items = load_items(conn)?;
+    let by_uid: HashMap<&str, &ItemData> = items.iter().map(|i| (i.view.uid.as_str(), i)).collect();
+    let picks: Vec<Option<String>> = if use_suggested {
+        auto_configure(conn, 50.0, false)
+            .ok()
+            .and_then(|a| a.heroes.into_iter().find(|h| h.hero_key == hero_key))
+            .map(|h| h.suggested.picks.into_iter().map(|p| p.uid).collect())
+            .unwrap_or_else(|| hero.view.equipped.clone())
+    } else {
+        hero.view.equipped.clone()
+    };
+    let fixed = build_mods(&hero_backdrop_opt(conn, hero, false)?, &picks, &by_uid);
+
+    let tree: Vec<serde_json::Value> = {
+        let json: String = conn
+            .query_row("SELECT tree_json FROM g_heroes WHERE hero_key = ?1", [hero_key], |r| r.get(0))
+            .map_err(e)?;
+        serde_json::from_str(&json).unwrap_or_default()
+    };
+    let mut nodes = Vec::new();
+    for x in &tree {
+        let Some(key) = x["key"].as_i64() else { continue };
+        let group_req = x["groupReq"].as_f64().unwrap_or(0.0) as i64;
+        let max_level = x["maxLevel"].as_f64().unwrap_or(1.0) as i64;
+        let kind = if x["type"].as_str() == Some("ACTIVESKILL") {
+            let def: Option<SkillDef> = conn
+                .query_row("SELECT def_json FROM g_skills WHERE attribute_key = ?1", [key], |r| r.get::<_, String>(0))
+                .optional()
+                .map_err(e)?
+                .and_then(|j| serde_json::from_str(&j).ok());
+            match def {
+                Some(d) => NodeKind::Active(d),
+                None => continue,
+            }
+        } else {
+            let row: Option<(Option<String>, Option<String>, f64, Option<String>)> = conn
+                .query_row("SELECT stat, mod, value, name_pt FROM g_passives WHERE key = ?1", [key], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                })
+                .optional()
+                .map_err(e)?;
+            match row {
+                Some((Some(stat), m, value, name_pt)) => NodeKind::Passive {
+                    stat,
+                    kind: ModKind::parse(m.as_deref().unwrap_or("FLAT")),
+                    value,
+                    name_pt: name_pt.unwrap_or_default(),
+                },
+                _ => continue,
+            }
+        };
+        nodes.push(TreeNode { key, group_req, max_level, kind });
+    }
+
+    let current_levels: HashMap<i64, i64> = {
+        let mut st = conn.prepare("SELECT key, level FROM acc_attributes").map_err(e)?;
+        let rows = st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))).map_err(e)?;
+        let keys: HashSet<i64> = nodes.iter().map(|n| n.key).collect();
+        rows.filter_map(Result::ok).filter(|(k, l)| keys.contains(k) && *l > 0).collect()
+    };
+    let current_points: i64 = current_levels.values().sum();
+    let budget = budget.filter(|b| *b > 0).unwrap_or(current_points).min(nodes.iter().map(|n| n.max_level).sum());
+    let slots = slots.filter(|s| *s > 0).unwrap_or(skill_slots(conn)?);
+    let (role, w, _) = class_profile(&hero.view.class);
+    let planner = Planner { fixed: &fixed, nodes: &nodes, slots, dps_weight: w, stage_level: 50.0 };
+    let rec_levels = planner.plan(budget);
+    let current = planner.evaluate(&current_levels);
+    let recommended = planner.evaluate(&rec_levels);
+
+    let mut tiers: Vec<i64> = nodes.iter().map(|n| n.group_req).collect();
+    tiers.sort();
+    tiers.dedup();
+    let views = nodes
+        .iter()
+        .map(|n| {
+            let (active, name_pt, name_en, detail, category) = match &n.kind {
+                NodeKind::Active(d) => (
+                    true,
+                    if d.name_pt.is_empty() { d.name_en.clone() } else { d.name_pt.clone() },
+                    d.name_en.clone(),
+                    {
+                        let desc = if d.desc_pt.is_empty() { &d.desc_en } else { &d.desc_pt };
+                        let v = rec_levels.get(&n.key).copied().unwrap_or(1).max(1);
+                        let val = d.levels.get((v - 1) as usize).copied().unwrap_or(0.0);
+                        let pct = desc.contains("{0}%");
+                        let shown = if pct { val / 10.0 } else { val };
+                        let s = if (shown - shown.round()).abs() < 1e-9 { format!("{}", shown.round()) } else { format!("{shown:.1}") };
+                        desc.replace("{0}", &s)
+                    },
+                    Some(d.category()),
+                ),
+                NodeKind::Passive { stat, kind, value, name_pt } => (
+                    false,
+                    if name_pt.is_empty() { stat.clone() } else { name_pt.clone() },
+                    stat.clone(),
+                    match kind {
+                        ModKind::Flat => format!("{} por nível", crate::stats::format_mod(stat, *kind, *value)),
+                        ModKind::Additive => format!("{} aumentado por nível", crate::stats::format_mod(stat, *kind, *value)),
+                        ModKind::Multiplicative => format!("{} multiplicativo por nível", crate::stats::format_mod(stat, *kind, *value)),
+                    },
+                    None,
+                ),
+            };
+            SkillNodeView {
+                key: n.key,
+                active,
+                name_pt,
+                name_en,
+                detail,
+                category,
+                tier: tiers.iter().position(|t| *t == n.group_req).unwrap_or(0) as i64 + 1,
+                group_req: n.group_req,
+                max_level: n.max_level,
+                current_level: current_levels.get(&n.key).copied().unwrap_or(0),
+                recommended_level: rec_levels.get(&n.key).copied().unwrap_or(0),
+                equipped_recommended: recommended.equipped.contains(&n.key),
+            }
+        })
+        .collect();
+    let delta_pct = if current.score > 0.0 { (recommended.score / current.score - 1.0) * 100.0 } else { 0.0 };
+    Ok(SkillPlan { hero_key, role: role.into(), budget, current_points, slots, nodes: views, current, recommended, delta_pct })
+}
+
 pub fn grades() -> Vec<&'static str> {
     GRADES.to_vec()
 }
@@ -1360,6 +1537,11 @@ mod tests {
         assert_eq!(reg.party_size, 2);
         assert!(reg.stages[0].ranking[0].verdict == "facil", "o estágio 1 deve ser fácil");
 
+        let plan = skill_plan(&conn, 101, Some(30), None, false).unwrap();
+        assert_eq!(plan.nodes.iter().map(|n| n.recommended_level).sum::<i64>(), 30);
+        assert!(plan.recommended.score >= plan.current.score);
+        assert!(plan.nodes.iter().any(|n| n.active && n.equipped_recommended));
+
         let id = save_build(&conn, "DPS", 101, "dps", best).unwrap();
         assert_eq!(list_builds(&conn).unwrap()[0].id, id);
         delete_build(&conn, id).unwrap();
@@ -1457,6 +1639,9 @@ mod demo_dump {
         w("market", serde_json::to_value(market_report(&conn).unwrap()).unwrap());
         w("regions", serde_json::to_value(region_report(&conn, true).unwrap()).unwrap());
         w("regions_current", serde_json::to_value(region_report(&conn, false).unwrap()).unwrap());
+        for hk in [101, 201, 301] {
+            w(&format!("skills_{hk}"), serde_json::to_value(skill_plan(&conn, hk, Some(60), None, true).unwrap()).unwrap());
+        }
     }
 }
 

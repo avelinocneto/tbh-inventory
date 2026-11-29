@@ -5,7 +5,7 @@ campos e idiomas (en-US, pt-BR) que o app usa.
 
 Uso: python3 scripts/build_gamedata.py <pasta_com_os_json_da_wiki>
 A pasta deve conter: items.json, items_detail.json, gear_types.json,
-heroes.json, passive_skills.json, rune_tree.json, monsters.json e a subpasta
+heroes.json, passive_skills.json, rune_tree.json, monsters.json, skills.json e a subpasta
 stages/ com um <id>.json por estágio (https://taskbarhero.wiki/data/stages/<id>.json)
 """
 import gzip, json, os, sys
@@ -37,6 +37,10 @@ def main(src):
                                 "SubWeaponGearType", "AttackDamage", "AttackSpeed", "CastSpeed",
                                 "CriticalChance", "CriticalDamage", "MaxHp", "Armor",
                                 "CooldownReduction", "MovementSpeed", "attribute_keys", "IsAvailable")})
+        heroes[-1]["attributes"] = [
+            {"key": a["key"], "type": a.get("type"), "groupReq": a.get("groupReq", 0), "maxLevel": a.get("maxLevel", 1),
+             "activeKey": (a.get("activeSkill") or {}).get("key")}
+            for a in h.get("attributes") or []]
     passives = [{"PassiveSkillKey": p["PassiveSkillKey"], "STATTYPE": p.get("STATTYPE"),
                  "MODTYPE": p.get("MODTYPE"), "Value": p.get("Value"),
                  "SkillNameKey_i18n": i18n(p.get("SkillNameKey_i18n"))}
@@ -66,7 +70,13 @@ def main(src):
         })
     monsters = [{"MonsterKey": m["MonsterKey"], "AttackSpeed": m.get("AttackSpeed"),
                  "attackElements": m.get("attackElements")} for m in load("monsters.json")]
-    out = {"stages": stages, "monsters": monsters, "items": items, "items_detail": details, "gear_types": load("gear_types.json"),
+    skills = [{"SkillKey": int(str(s["SkillKey"]).strip()), "name": i18n(s.get("SkillNameKey_i18n")),
+               "desc": i18n(s.get("SkillDescriptionKey_i18n")), "ACTIVATIONTYPE": s.get("ACTIVATIONTYPE"),
+               "ActivationValue": s.get("ActivationValue"), "Param1": s.get("Param1"),
+               "DamageType": s.get("DamageType"), "DamageDeliveryType": s.get("DamageDeliveryType"),
+               "AttributeKey": s.get("AttributeKey"), "levels": [l.get("value") for l in s.get("levels") or []]}
+              for s in load("skills.json") if s.get("AttributeKey")]
+    out = {"skills": skills, "stages": stages, "monsters": monsters, "items": items, "items_detail": details, "gear_types": load("gear_types.json"),
            "heroes": heroes, "passive_skills": passives, "rune_tree": runes}
     dst = os.path.join(os.path.dirname(__file__), "..", "src-tauri", "resources", "gamedata.json.gz")
     raw = json.dumps(out, ensure_ascii=False, separators=(",", ":")).encode()

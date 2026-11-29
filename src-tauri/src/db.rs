@@ -130,6 +130,15 @@ CREATE TABLE g_stages (
     boss_json TEXT                -- mesmo formato, ou NULL
 );
 "#,
+    r#"
+-- Árvore de habilidades de cada herói e definição das habilidades ativas
+ALTER TABLE g_heroes ADD COLUMN tree_json TEXT NOT NULL DEFAULT '[]';
+CREATE TABLE g_skills (
+    key INTEGER PRIMARY KEY,
+    attribute_key INTEGER NOT NULL,
+    def_json TEXT NOT NULL
+);
+"#,
 ];
 
 pub fn open(path: &Path) -> rusqlite::Result<Connection> {

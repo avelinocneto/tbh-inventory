@@ -46,6 +46,7 @@ pub struct RawGameData {
     pub rune_tree: Value,
     pub stages: Vec<Value>,
     pub monsters: Vec<Value>,
+    pub skills: Vec<Value>,
 }
 
 fn as_vec(v: Value) -> Vec<Value> {
@@ -69,6 +70,7 @@ impl RawGameData {
             rune_tree: v["rune_tree"].take(),
             stages: as_vec(v["stages"].take()),
             monsters: as_vec(v["monsters"].take()),
+            skills: as_vec(v["skills"].take()),
         })
     }
 
@@ -93,6 +95,7 @@ impl RawGameData {
             passive_skills: as_vec(get(&client, "passive_skills").await?),
             rune_tree: get(&client, "rune_tree").await?,
             monsters: as_vec(get(&client, "monsters").await?),
+            skills: as_vec(get(&client, "skills").await?),
             stages: {
                 let list = as_vec(get(&client, "stages").await?);
                 let mut out = Vec::with_capacity(list.len());
@@ -187,8 +190,8 @@ pub fn ingest(conn: &mut Connection, raw: &RawGameData, source: &str) -> rusqlit
         }
 
         let mut ins_hero = tx.prepare(
-            "INSERT INTO g_heroes(hero_key, class, name_en, name_pt, main_gear, sub_gear, base_json, attribute_keys)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            "INSERT INTO g_heroes(hero_key, class, name_en, name_pt, main_gear, sub_gear, base_json, attribute_keys, tree_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         )?;
         for h in &raw.heroes {
             let Some(key) = h.get("HeroKey").and_then(|x| x.as_i64()) else { continue };
@@ -200,6 +203,25 @@ pub fn ingest(conn: &mut Connection, raw: &RawGameData, source: &str) -> rusqlit
                 base.insert(st.into(), Value::from(n(h, st)));
             }
             let attrs = h.get("attribute_keys").cloned().unwrap_or(Value::Array(vec![]));
+            // Árvore: aceita o formato reduzido do snapshot e o completo da wiki
+            let tree: Vec<Value> = h
+                .get("attributes")
+                .and_then(|a| a.as_array())
+                .map(|a| {
+                    a.iter()
+                        .map(|x| {
+                            serde_json::json!({
+                                "key": x.get("key"),
+                                "type": x.get("type"),
+                                "groupReq": n(x, "groupReq"),
+                                "maxLevel": n(x, "maxLevel"),
+                                "activeKey": x.get("activeKey").cloned()
+                                    .or_else(|| x.get("activeSkill").and_then(|s| s.get("key")).cloned()),
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
             ins_hero.execute(params![
                 key,
                 s(h, "ClassType").unwrap_or_default(),
@@ -209,6 +231,7 @@ pub fn ingest(conn: &mut Connection, raw: &RawGameData, source: &str) -> rusqlit
                 s(h, "SubWeaponGearType").unwrap_or_default(),
                 Value::Object(base).to_string(),
                 attrs.to_string(),
+                Value::Array(tree).to_string(),
             ])?;
         }
 
@@ -298,16 +321,55 @@ pub fn ingest(conn: &mut Connection, raw: &RawGameData, source: &str) -> rusqlit
             ])?;
         }
     }
+    {
+        tx.execute("DELETE FROM g_skills", [])?;
+        let mut ins = tx.prepare("INSERT OR REPLACE INTO g_skills(key, attribute_key, def_json) VALUES (?1, ?2, ?3)")?;
+        let txt = |v: Option<&Value>, lang: &str| -> String {
+            match v {
+                Some(Value::String(s)) => s.clone(),
+                other => name(other, lang),
+            }
+        };
+        for sk in &raw.skills {
+            let key = match sk.get("SkillKey") {
+                Some(Value::Number(x)) => x.as_i64(),
+                Some(Value::String(x)) => x.trim().parse().ok(),
+                _ => None,
+            };
+            let (Some(key), Some(attr)) = (key, sk.get("AttributeKey").and_then(|a| a.as_i64())) else { continue };
+            let names = sk.get("name").or_else(|| sk.get("SkillNameKey_i18n"));
+            let descs = sk.get("desc").or_else(|| sk.get("SkillDescriptionKey_i18n"));
+            let levels: Vec<f64> = sk
+                .get("levels")
+                .and_then(|l| l.as_array())
+                .map(|a| a.iter().map(|x| x.as_f64().unwrap_or_else(|| n(x, "value"))).collect())
+                .unwrap_or_default();
+            let def = crate::skills::SkillDef {
+                key,
+                name_en: txt(names, "en-US"),
+                name_pt: txt(names, "pt-BR"),
+                desc_en: txt(descs, "en-US"),
+                desc_pt: txt(descs, "pt-BR"),
+                activation: s(sk, "ACTIVATIONTYPE").unwrap_or_default(),
+                activation_value: n(sk, "ActivationValue"),
+                param1: n(sk, "Param1"),
+                damage_type: s(sk, "DamageType").unwrap_or_else(|| "Physical".into()),
+                delivery: s(sk, "DamageDeliveryType").unwrap_or_default(),
+                levels,
+            };
+            ins.execute(params![key, attr, serde_json::to_string(&def).unwrap_or_default()])?;
+        }
+    }
     db::set_meta(&tx, "game_data_source", source)?;
     db::set_meta(&tx, "game_data_items", &count.to_string())?;
-    db::set_meta(&tx, "game_data_schema", "3")?;
+    db::set_meta(&tx, "game_data_schema", "4")?;
     tx.commit()?;
     Ok(count)
 }
 
 /// Garante que o catálogo existe (na primeira execução usa o snapshot).
 pub fn ensure_loaded(conn: &mut Connection) -> Result<(), String> {
-    if db::get_meta(conn, "game_data_source").is_some() && db::get_meta(conn, "game_data_schema").as_deref() == Some("3") {
+    if db::get_meta(conn, "game_data_source").is_some() && db::get_meta(conn, "game_data_schema").as_deref() == Some("4") {
         return Ok(());
     }
     let raw = RawGameData::snapshot()?;
@@ -343,5 +405,7 @@ mod tests {
             .unwrap();
         assert_eq!(lvl, 90);
         assert!(mons.contains("Fire"));
+        let skills: i64 = conn.query_row("SELECT COUNT(*) FROM g_skills", [], |r| r.get(0)).unwrap();
+        assert_eq!(skills, 36);
     }
 }
