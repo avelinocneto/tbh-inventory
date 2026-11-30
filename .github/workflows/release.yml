@@ -1,12 +1,23 @@
 name: Release Windows
 
-# Publica uma release com o instalador e o .exe portátil ao enviar uma tag vX.Y.Z.
+# Publica uma release com o instalador e o .exe portátil.
+# Dispare em Actions → "Release Windows" → Run workflow (informando a versão),
+# ou enviando uma tag vX.Y.Z.
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Versão da release (ex.: v0.1.0)"
+        required: true
+        default: "v0.1.0"
 
 permissions:
   contents: write
+
+env:
+  TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.version || github.ref_name }}
 
 jobs:
   windows:
@@ -35,8 +46,8 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           tauriScript: bun run tauri
-          tagName: ${{ github.ref_name }}
-          releaseName: "TBH Inventory ${{ github.ref_name }}"
+          tagName: ${{ env.TAG }}
+          releaseName: "TBH Inventory ${{ env.TAG }}"
           releaseBody: |
             Analisador de inventário e otimizador de builds para TBH: Task Bar Hero.
 
@@ -56,4 +67,4 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           cp src-tauri/target/release/tbh-inventory.exe TBH-Inventory-portable.exe
-          gh release upload "${{ github.ref_name }}" TBH-Inventory-portable.exe --clobber
+          gh release upload "$TAG" TBH-Inventory-portable.exe --clobber
