@@ -3,6 +3,20 @@
 App desktop (Tauri 2 + React + SQLite) que lê o save do **TBH: Task Bar Hero**, mostra seu inventário e
 calcula as **melhores combinações de equipamentos** para cada herói. Tudo roda local, sem servidor.
 
+## Download
+
+Baixe a versão mais recente em [Releases](../../releases):
+- **`*_x64-setup.exe`**: instalador (recomendado)
+- **`TBH-Inventory-portable.exe`**: executável único, sem instalar
+
+Requer Windows 10/11 com WebView2, que já vem instalado.
+
+## Privacidade
+
+O save é lido e decriptado só no seu computador. O app não envia nenhum dado seu para lugar nenhum. As únicas
+conexões externas são feitas quando você clica em "Atualizar dados do jogo" ou "Atualizar preços" e vão para a
+taskbarhero.wiki, sem nenhum dado da sua conta.
+
 ## Funcionalidades
 
 - **Importação direta do save** (`%USERPROFILE%\AppData\LocalLow\TesseractStudio\TaskbarHero\SaveFile_Live.es3`).

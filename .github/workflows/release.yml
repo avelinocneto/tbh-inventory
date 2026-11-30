@@ -1,0 +1,59 @@
+name: Release Windows
+
+# Publica uma release com o instalador e o .exe portátil ao enviar uma tag vX.Y.Z.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: oven-sh/setup-bun@v2
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "./src-tauri -> target"
+
+      - name: Dependências do frontend
+        run: bun install --frozen-lockfile
+
+      - name: Testes
+        working-directory: src-tauri
+        run: cargo test --locked
+
+      - name: Build e release
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tauriScript: bun run tauri
+          tagName: ${{ github.ref_name }}
+          releaseName: "TBH Inventory ${{ github.ref_name }}"
+          releaseBody: |
+            Analisador de inventário e otimizador de builds para TBH: Task Bar Hero.
+
+            **Downloads**
+            - `*_x64-setup.exe`: instalador (recomendado)
+            - `*_x64_en-US.msi`: instalador MSI
+            - `TBH-Inventory-portable.exe`: executável único, sem instalar (precisa do WebView2, que já vem no Windows 10/11)
+
+            O app lê o save do jogo localmente e não envia nenhum dado seu. Ele acessa a internet só para baixar
+            o catálogo do jogo e os preços do Mercado da Steam pela taskbarhero.wiki, e só quando você pede.
+          releaseDraft: false
+          prerelease: false
+
+      - name: Anexar .exe portátil
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          cp src-tauri/target/release/tbh-inventory.exe TBH-Inventory-portable.exe
+          gh release upload "${{ github.ref_name }}" TBH-Inventory-portable.exe --clobber

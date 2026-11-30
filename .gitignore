@@ -3,3 +3,14 @@ dist/
 src-tauri/target/
 src-tauri/gen/
 *.log
+
+# Nunca versionar saves, bancos locais ou segredos
+*.es3
+*.es3.bak
+*.db
+*.db-wal
+*.db-shm
+.env
+.env.*
+*.pem
+*.key
