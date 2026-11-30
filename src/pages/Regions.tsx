@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { api, errMsg, type HeroStage, type HeroView, type RegionReport } from "../api";
-import { fmtNum, heroName } from "../labels";
+import { fmtNum, formationLabel, heroName } from "../labels";
 
 interface Props {
   heroes: HeroView[];
@@ -99,7 +99,9 @@ export default function Regions({ heroes, hasItems, notify }: Props) {
         <div className="stat-row">
           {rep.heroes.map((h) => (
             <div className="card stat" key={h.heroKey}>
-              <span className="muted small">{heroName(heroByKey.get(h.heroKey))} — mais longe que aguenta sozinho</span>
+              <span className="muted small">
+                {heroName(heroByKey.get(h.heroKey))} · {formationLabel(heroByKey.get(h.heroKey))} — mais longe que aguenta sozinho
+              </span>
               <b>
                 {h.bestStageNamePt ? `${h.bestStageNamePt} · nv ${h.bestStageLevel}` : "nenhum estágio"}
               </b>
@@ -110,6 +112,20 @@ export default function Regions({ heroes, hasItems, notify }: Props) {
             </div>
           ))}
         </div>
+      )}
+
+      {rep && (
+        <p className="muted small">
+          Sua formação hoje:{" "}
+          <b>
+            {heroes
+              .filter((h) => h.formationPos != null)
+              .sort((a, b) => (a.formationPos ?? 0) - (b.formationPos ?? 0))
+              .map((h) => heroName(h))
+              .join(" → ") || "não encontrada no save"}
+          </b>{" "}
+          · o jogo libera {rep.partySize} vagas com as suas runas.
+        </p>
       )}
 
       <div className="build-tabs">

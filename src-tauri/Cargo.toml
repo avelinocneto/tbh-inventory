@@ -1,6 +1,6 @@
 [package]
 name = "tbh-inventory"
-version = "0.1.0"
+version = "0.1.1"
 description = "Analisador de inventário e otimizador de builds para TBH: Task Bar Hero"
 edition = "2021"
 

@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { api, errMsg, type AppStatus, type HeroView } from "../api";
-import { fmtNum, heroName } from "../labels";
+import { fmtNum, formationLabel, heroName } from "../labels";
 
 interface Props {
   status: AppStatus | null;
@@ -141,6 +141,7 @@ export default function Home({ status, heroes, onImported, notify }: Props) {
             <thead>
               <tr>
                 <th>Herói</th>
+                <th>Formação</th>
                 <th>DPS</th>
                 <th>EHP (estágio 50)</th>
                 <th>Dano</th>
@@ -156,6 +157,7 @@ export default function Home({ status, heroes, onImported, notify }: Props) {
                   <td>
                     <b>{heroName(h)}</b> <span className="muted">{h.class}</span>
                   </td>
+                  <td className={h.formationPos != null ? "" : "muted"}>{formationLabel(h)}</td>
                   <td>{fmtNum(h.summary.dps, 1)}</td>
                   <td>{fmtNum(h.summary.ehp)}</td>
                   <td>{fmtNum(h.summary.attackDamage)}</td>

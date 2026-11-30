@@ -169,3 +169,8 @@ export function fmtMoney(cents: number | null | undefined, currency: number | nu
   const code = CURRENCIES[currency ?? 7] ?? "BRL";
   return (cents / 100).toLocaleString("pt-BR", { style: "currency", currency: code });
 }
+
+export function formationLabel(h: HeroView | undefined): string {
+  if (!h) return "";
+  return h.formationPos != null ? `Formação #${h.formationPos}` : "Reserva";
+}

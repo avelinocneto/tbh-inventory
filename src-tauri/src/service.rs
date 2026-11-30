@@ -86,6 +86,8 @@ pub struct HeroView {
     pub main_gear: String,
     pub sub_gear: String,
     pub unlocked: bool,
+    /// Posição na formação do jogo (1 = primeiro), se estiver nela
+    pub formation_pos: Option<i64>,
     pub equipped: Vec<Option<String>>,
     pub summary: Summary,
 }
@@ -233,11 +235,13 @@ pub fn import_parsed(conn: &mut Connection, save: &ParsedSave, file: &str) -> Re
                     .map_err(e)?;
             }
         }
-        let mut ins_h =
-            tx.prepare("INSERT OR REPLACE INTO acc_heroes(hero_key, unlocked, equipped_json) VALUES (?1, ?2, ?3)").map_err(e)?;
+        let mut ins_h = tx
+            .prepare("INSERT OR REPLACE INTO acc_heroes(hero_key, unlocked, equipped_json, formation_pos) VALUES (?1, ?2, ?3, ?4)")
+            .map_err(e)?;
         for h in &save.heroes {
+            let pos = save.formation.iter().position(|k| *k == h.hero_key).map(|p| p as i64 + 1);
             ins_h
-                .execute(params![h.hero_key, h.unlocked, serde_json::to_string(&h.equipped).map_err(e)?])
+                .execute(params![h.hero_key, h.unlocked, serde_json::to_string(&h.equipped).map_err(e)?, pos])
                 .map_err(e)?;
         }
         let mut ins_a = tx.prepare("INSERT OR REPLACE INTO acc_attributes(key, level) VALUES (?1, ?2)").map_err(e)?;
@@ -295,6 +299,14 @@ pub fn status(conn: &Connection, db_path: &str) -> Res<AppStatus> {
 struct ItemData {
     view: ItemView,
     mods: Vec<Mod>,
+    /// Itens com a mesma assinatura (mesmo ID e mesmos stats) são equivalentes
+    sig: String,
+}
+
+fn signature(item_key: i64, mods: &[Mod]) -> String {
+    let mut parts: Vec<String> = mods.iter().map(|m| format!("{}:{}:{}", m.stat, m.kind.as_str(), m.raw)).collect();
+    parts.sort();
+    format!("{item_key}|{}", parts.join(","))
 }
 
 fn load_items(conn: &Connection) -> Res<Vec<ItemData>> {
@@ -394,7 +406,8 @@ fn load_items(conn: &Connection) -> Res<Vec<ItemData>> {
                 tier: Some(*tier),
             });
         }
-        out.push(ItemData { view, mods });
+        let sig = signature(view.item_key, &mods);
+        out.push(ItemData { view, mods, sig });
     }
     Ok(out)
 }
@@ -426,8 +439,9 @@ fn load_heroes(conn: &Connection) -> Res<Vec<HeroData>> {
     let mut st = conn
         .prepare(
             "SELECT h.hero_key, h.class, h.name_en, h.name_pt, h.main_gear, h.sub_gear, h.base_json, h.attribute_keys,
-                    COALESCE(a.unlocked, 0), COALESCE(a.equipped_json, '[]')
-             FROM g_heroes h LEFT JOIN acc_heroes a ON a.hero_key = h.hero_key ORDER BY h.hero_key",
+                    COALESCE(a.unlocked, 0), COALESCE(a.equipped_json, '[]'), a.formation_pos
+             FROM g_heroes h LEFT JOIN acc_heroes a ON a.hero_key = h.hero_key
+             ORDER BY a.formation_pos IS NULL, a.formation_pos, COALESCE(a.unlocked, 0) DESC, h.hero_key",
         )
         .map_err(e)?;
     let rows = st
@@ -443,12 +457,14 @@ fn load_heroes(conn: &Connection) -> Res<Vec<HeroData>> {
                 r.get::<_, String>(7)?,
                 r.get::<_, bool>(8)?,
                 r.get::<_, String>(9)?,
+                r.get::<_, Option<i64>>(10)?,
             ))
         })
         .map_err(e)?;
     let mut out = Vec::new();
     for row in rows {
-        let (hero_key, class, name_en, name_pt, main_gear, sub_gear, base, attrs, unlocked, equipped) = row.map_err(e)?;
+        let (hero_key, class, name_en, name_pt, main_gear, sub_gear, base, attrs, unlocked, equipped, formation_pos) =
+            row.map_err(e)?;
         let mut equipped: Vec<Option<String>> = serde_json::from_str(&equipped).unwrap_or_default();
         equipped.resize(10, None);
         out.push(HeroData {
@@ -460,6 +476,7 @@ fn load_heroes(conn: &Connection) -> Res<Vec<HeroData>> {
                 main_gear,
                 sub_gear,
                 unlocked,
+                formation_pos,
                 equipped,
                 summary: Summary::default(),
             },
@@ -572,6 +589,20 @@ fn make_build(
     goal: &Goal,
     current_value: Option<f64>,
 ) -> BuildView {
+    // Se o item sugerido é idêntico ao que o herói já usa no slot, mantém o atual
+    let picks: Vec<Option<String>> = (0..10)
+        .map(|slot| {
+            let pick = picks.get(slot).cloned().flatten();
+            let cur = hero.view.equipped[slot].as_deref();
+            match (&pick, cur) {
+                (Some(p), Some(c)) if p != c && items.get(p.as_str()).map(|i| &i.sig) == items.get(c).map(|i| &i.sig) => {
+                    Some(c.to_string())
+                }
+                _ => pick,
+            }
+        })
+        .collect();
+    let picks = &picks[..];
     let mods = build_mods(backdrop, picks, items);
     let (value, meets) = optimizer::evaluate(&mods, goal);
     let picks = (0..10)
@@ -607,11 +638,23 @@ fn slot_candidates(hero: &HeroData, items: &[ItemData], keep: impl Fn(&ItemData)
     (0..10)
         .map(|slot| {
             let Some(gear) = hero.slot_gear(slot) else { return vec![] };
-            items
-                .iter()
-                .filter(|i| i.view.known && i.view.gear == gear && keep(i))
-                .map(|i| ItemCand { id: i.view.uid.clone(), mods: i.mods.clone() })
-                .collect()
+            // Entre itens idênticos o otimizador fica com o primeiro da lista:
+            // o que o herói já usa neste slot, depois um livre, por último um de outro herói.
+            let mut list: Vec<&ItemData> =
+                items.iter().filter(|i| i.view.known && i.view.gear == gear && keep(i)).collect();
+            let rank = |i: &ItemData| {
+                if hero.view.equipped[slot].as_deref() == Some(i.view.uid.as_str()) {
+                    0
+                } else if i.view.hero_key.is_none() {
+                    1
+                } else if i.view.hero_key == Some(hero.view.hero_key) {
+                    2
+                } else {
+                    3
+                }
+            };
+            list.sort_by_key(|i| rank(i));
+            list.into_iter().map(|i| ItemCand { id: i.view.uid.clone(), mods: i.mods.clone() }).collect()
         })
         .collect()
 }
@@ -886,8 +929,13 @@ pub fn auto_configure(conn: &Connection, stage_level: f64, include_trading: bool
     }
     // Quem depende mais de dano escolhe primeiro na 1ª rodada; depois cada
     // herói é reotimizado com os itens que os outros não estão usando, até estabilizar.
+    // Heróis na formação escolhem antes dos reservas
     let mut order: Vec<usize> = (0..n).collect();
-    order.sort_by(|a, b| class_profile(&active[*b].view.class).1.total_cmp(&class_profile(&active[*a].view.class).1));
+    order.sort_by(|a, b| {
+        let fa = active[*a].view.formation_pos.unwrap_or(i64::MAX);
+        let fb = active[*b].view.formation_pos.unwrap_or(i64::MAX);
+        fa.cmp(&fb).then(class_profile(&active[*b].view.class).1.total_cmp(&class_profile(&active[*a].view.class).1))
+    });
     let mut assign: Vec<Vec<Option<String>>> = vec![vec![None; 10]; n];
     let opts = OptOptions { top_n: 1, ..Default::default() };
     let mut rounds = 0;
@@ -908,6 +956,30 @@ pub fn auto_configure(conn: &Connection, stage_level: f64, include_trading: bool
             let picks = found.into_iter().next().map(|b| b.picks).unwrap_or_else(|| vec![None; 10]);
             if picks != assign[i] {
                 assign[i] = picks;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    // Troca entre itens idênticos não muda nada: se um herói recebeu a cópia
+    // que está com outro e o seu próprio item equivalente foi para lá, desfaz a troca.
+    let sig = |uid: &str| by_uid.get(uid).map(|i| i.sig.as_str());
+    loop {
+        let mut changed = false;
+        for i in 0..n {
+            for s in 0..10 {
+                let (Some(x), Some(y)) = (assign[i][s].clone(), active[i].view.equipped[s].clone()) else { continue };
+                if x == y || sig(&x) != sig(&y) {
+                    continue;
+                }
+                if let Some((j, t)) =
+                    (0..n).flat_map(|j| (0..10).map(move |t| (j, t))).find(|(j, t)| assign[*j][*t].as_deref() == Some(y.as_str()))
+                {
+                    assign[j][t] = Some(x.clone());
+                }
+                assign[i][s] = Some(y);
                 changed = true;
             }
         }
@@ -1488,6 +1560,7 @@ mod tests {
             inventory: vec![],
             stash: vec![],
             trading: vec![],
+            formation: vec![101],
         };
         let info = import_parsed(&mut conn, &save, "teste.es3").unwrap();
         assert_eq!(info.items, 9);
@@ -1546,6 +1619,57 @@ mod tests {
         assert_eq!(list_builds(&conn).unwrap()[0].id, id);
         delete_build(&conn, id).unwrap();
         assert!(list_builds(&conn).unwrap().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod duplicate_tests {
+    use super::*;
+    use crate::save::{SaveHero, SaveItem};
+
+    #[test]
+    fn identical_items_are_not_swapped_between_heroes() {
+        let mut conn = crate::db::open_in_memory().unwrap();
+        crate::gamedata::ensure_loaded(&mut conn).unwrap();
+        let helmet: i64 = conn.query_row("SELECT id FROM g_items WHERE gear='HELMET' ORDER BY level DESC LIMIT 1", [], |r| r.get(0)).unwrap();
+        // Duas cópias idênticas do mesmo elmo, uma em cada herói, e uma terceira livre
+        let items = vec![
+            SaveItem { uid: "1000000000000000001".into(), item_key: helmet, enchants: vec![] },
+            SaveItem { uid: "1000000000000000002".into(), item_key: helmet, enchants: vec![] },
+            SaveItem { uid: "1000000000000000003".into(), item_key: helmet, enchants: vec![] },
+        ];
+        let eq = |uid: &str| {
+            let mut v = vec![None; 10];
+            v[2] = Some(uid.to_string());
+            v
+        };
+        let save = ParsedSave {
+            items,
+            heroes: vec![
+                SaveHero { hero_key: 101, unlocked: true, equipped: eq("1000000000000000002") },
+                SaveHero { hero_key: 201, unlocked: true, equipped: eq("1000000000000000001") },
+            ],
+            formation: vec![201, 101],
+            ..Default::default()
+        };
+        import_parsed(&mut conn, &save, "x.es3").unwrap();
+
+        let hs = heroes(&conn).unwrap();
+        assert_eq!(hs[0].hero_key, 201, "a lista segue a formação");
+        assert_eq!(hs[0].formation_pos, Some(1));
+
+        let auto = auto_configure(&conn, 50.0, false).unwrap();
+        let mut used = HashSet::new();
+        for h in &auto.heroes {
+            let helm = &h.suggested.picks[2];
+            assert!(!helm.changed, "herói {} não deve trocar por um elmo idêntico", h.hero_key);
+            assert!(used.insert(helm.uid.clone().unwrap()), "o mesmo item não pode ir para dois heróis");
+        }
+        for hk in [101, 201] {
+            let goal = Goal { objective: crate::optimizer::Objective::Dps, stage_level: 50.0, min_ehp: None };
+            let r = optimize(&conn, &OptimizeRequest { hero_key: hk, goal, include_other_heroes: true, include_trading: false, top_n: Some(1) }).unwrap();
+            assert!(!r.builds[0].picks[2].changed, "otimizador manual também não troca por item idêntico");
+        }
     }
 }
 
@@ -1610,6 +1734,7 @@ mod demo_dump {
             runes: vec![(408, 3)],
             inventory: vec![],
             trading: vec![],
+            formation: vec![101],
         };
         import_parsed(&mut conn, &save, "SaveFile_Live.es3").unwrap();
         let w = |name: &str, v: serde_json::Value| std::fs::write(format!("{dir}/{name}.json"), v.to_string()).unwrap();

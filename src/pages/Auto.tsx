@@ -1,7 +1,7 @@
 import { useMemo, useState } from "react";
 import { api, errMsg, type AutoResponse, type HeroView } from "../api";
 import { GearLabel, GradeBadge, ItemName } from "../components";
-import { SLOT_LABELS, fmtNum, fmtPct, goalLabel, heroName } from "../labels";
+import { SLOT_LABELS, fmtNum, fmtPct, formationLabel, goalLabel, heroName } from "../labels";
 
 interface Props {
   heroes: HeroView[];
@@ -50,7 +50,7 @@ export default function Auto({ heroes, notify }: Props) {
           <p className="muted">
             Define o papel de cada herói pela classe (tanque, suporte, lutador, dano) e escolhe o equilíbrio entre dano e
             sobrevivência adequado. Depois distribui seus itens entre <b>todos os heróis desbloqueados ao mesmo tempo</b>,
-            sem repetir item.
+            sem repetir item. Quem está na formação escolhe primeiro, e itens idênticos não são trocados entre heróis.
           </p>
         </div>
         <div className="auto-controls">
@@ -83,6 +83,7 @@ export default function Auto({ heroes, notify }: Props) {
                 {heroName(hero)} <span className="muted">{hero?.class}</span>
               </h3>
               <span className="role">{h.role}</span>
+              <span className={hero?.formationPos != null ? "formation" : "formation bench"}>{formationLabel(hero)}</span>
               <span className="muted small">{goalLabel(h.goal)}</span>
               <span className="spacer" />
               <span className={dDps != null && dDps > 0.05 ? "pos" : dDps != null && dDps < -0.05 ? "neg" : "muted"}>DPS {fmtPct(dDps)}</span>

@@ -135,6 +135,8 @@ pub struct ParsedSave {
     pub inventory: Vec<String>,
     pub stash: Vec<String>,
     pub trading: Vec<String>,
+    /// Heróis na formação, na ordem do jogo (commonSaveData.arrangedHeroKey)
+    pub formation: Vec<i64>,
 }
 
 fn id_str(v: &Value) -> Option<String> {
@@ -232,6 +234,10 @@ pub fn parse_player(player: &Value) -> Result<ParsedSave, String> {
         inventory: uid_list(player, "inventorySaveDatas"),
         stash: uid_list(player, "stashSaveDatas"),
         trading: uid_list(player, "tradingStashSaveDatas"),
+        formation: player
+            .get("commonSaveData")
+            .map(|c| arr(c, "arrangedHeroKey").iter().map(|v| int(Some(v))).filter(|k| *k > 0).collect())
+            .unwrap_or_default(),
     })
 }
 
@@ -262,7 +268,8 @@ mod tests {
     const SAMPLE_PLAYER: &str = r#"{"itemSaveDatas":[{"UniqueId":638812345678901234,"ItemKey":316141,"EnchantData":[{"StatType":3,"StatModKey":5001,"ModType":0,"Value":30,"Tier":2},{"StatType":0,"StatModKey":0,"ModType":0,"Value":0,"Tier":0}]},{"UniqueId":638812345678901235,"ItemKey":10011,"EnchantData":[]}],
         "heroSaveDatas":[{"heroKey":101,"IsUnLock":true,"equippedItemIds":[638812345678901234,0,0,0,0,0,0,0,0,0]}],
         "attributeSaveDatas":[{"Key":101001,"Level":3}],"RuneSaveData":[{"RuneKey":408,"Level":2}],
-        "inventorySaveDatas":[{"ItemUniqueId":638812345678901235,"IsUnlock":true}],"stashSaveDatas":[],"tradingStashSaveDatas":[]}"#;
+        "inventorySaveDatas":[{"ItemUniqueId":638812345678901235,"IsUnlock":true}],"stashSaveDatas":[],"tradingStashSaveDatas":[],
+        "commonSaveData":{"arrangedHeroKey":[301,101,0]}}"#;
 
     #[test]
     fn roundtrip_decrypt_and_parse() {
@@ -281,6 +288,7 @@ mod tests {
         assert_eq!(save.inventory, vec!["638812345678901235"]);
         assert_eq!(save.attributes, vec![(101001, 3)]);
         assert_eq!(save.runes, vec![(408, 2)]);
+        assert_eq!(save.formation, vec![301, 101]);
         assert!(load(&file, "senha-errada").is_err());
     }
 

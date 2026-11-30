@@ -75,6 +75,7 @@ export interface HeroView {
   mainGear: string;
   subGear: string;
   unlocked: boolean;
+  formationPos: number | null;
   equipped: (string | null)[];
   summary: Summary;
 }

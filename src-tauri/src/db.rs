@@ -139,6 +139,10 @@ CREATE TABLE g_skills (
     def_json TEXT NOT NULL
 );
 "#,
+    r#"
+-- Posição do herói na formação do jogo (1 = primeiro); NULL = fora da formação
+ALTER TABLE acc_heroes ADD COLUMN formation_pos INTEGER;
+"#,
 ];
 
 pub fn open(path: &Path) -> rusqlite::Result<Connection> {
