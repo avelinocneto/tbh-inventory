@@ -1177,8 +1177,11 @@ pub struct StageEval {
     pub per_wave: i64,
     pub elements: Vec<String>,
     pub boss_name_pt: Option<String>,
+    /// Sua formação atual lutando junta
+    pub formation: Option<crate::regions::HeroStage>,
+    /// Cada herói sozinho
     pub ranking: Vec<crate::regions::HeroStage>,
-    /// Melhor grupo (até o tamanho permitido pelas runas) entre os que aguentam
+    /// Melhor grupo possível (entre os heróis desbloqueados) que aguenta
     pub party: Vec<i64>,
     pub party_clear_secs: Option<f64>,
 }
@@ -1188,6 +1191,7 @@ pub struct StageEval {
 pub struct HeroRegionSummary {
     pub hero_key: i64,
     pub dps: f64,
+    pub aoe_dps: f64,
     pub max_hp: f64,
     /// Estágio mais alto que o herói aguenta sozinho (veredito ok ou fácil)
     pub best_stage: Option<i64>,
@@ -1201,6 +1205,13 @@ pub struct HeroRegionSummary {
 pub struct RegionReport {
     pub use_suggested: bool,
     pub party_size: usize,
+    /// Heróis da formação considerados (na ordem do jogo)
+    pub formation: Vec<i64>,
+    /// Estágio mais alto que a formação aguenta
+    pub formation_best_stage: Option<i64>,
+    pub reference_stage: Option<i64>,
+    /// Fator aplicado às margens para que o estágio de referência seja "aguenta"
+    pub calibration: f64,
     pub heroes: Vec<HeroRegionSummary>,
     pub stages: Vec<StageEval>,
 }
@@ -1225,8 +1236,69 @@ fn party_size(conn: &Connection) -> Res<usize> {
     Ok(2 + extra.round().max(0.0) as usize)
 }
 
-pub fn region_report(conn: &Connection, use_suggested: bool) -> Res<RegionReport> {
-    use crate::regions::{evaluate, Enemy, Fighter, StageInput};
+struct StageRow {
+    key: i64,
+    act: i64,
+    no: i64,
+    level: i64,
+    difficulty: String,
+    kind: String,
+    name_en: String,
+    name_pt: String,
+    waves: i64,
+    per_wave: i64,
+    monsters: Vec<crate::regions::Enemy>,
+    boss: Option<crate::regions::Enemy>,
+}
+
+fn load_stages(conn: &Connection) -> Res<Vec<StageRow>> {
+    let mut st = conn
+        .prepare(
+            "SELECT key, act, no, level, difficulty, type, name_en, name_pt, waves, per_wave, monsters_json, boss_json
+             FROM g_stages ORDER BY level, key",
+        )
+        .map_err(e)?;
+    let rows = st
+        .query_map([], |r| {
+            Ok(StageRow {
+                key: r.get(0)?,
+                act: r.get(1)?,
+                no: r.get(2)?,
+                level: r.get(3)?,
+                difficulty: r.get(4)?,
+                kind: r.get(5)?,
+                name_en: r.get(6)?,
+                name_pt: r.get(7)?,
+                waves: r.get(8)?,
+                per_wave: r.get(9)?,
+                monsters: serde_json::from_str(&r.get::<_, String>(10)?).unwrap_or_default(),
+                boss: r.get::<_, Option<String>>(11)?.and_then(|b| serde_json::from_str(&b).ok()),
+            })
+        })
+        .map_err(e)?;
+    rows.collect::<Result<_, _>>().map_err(e)
+}
+
+fn combinations(n: usize, k: usize) -> Vec<Vec<usize>> {
+    let mut out = Vec::new();
+    let mut cur = Vec::new();
+    fn rec(start: usize, n: usize, k: usize, cur: &mut Vec<usize>, out: &mut Vec<Vec<usize>>) {
+        if cur.len() == k {
+            out.push(cur.clone());
+            return;
+        }
+        for i in start..n {
+            cur.push(i);
+            rec(i + 1, n, k, cur, out);
+            cur.pop();
+        }
+    }
+    rec(0, n, k.min(n), &mut cur, &mut out);
+    out
+}
+
+pub fn region_report(conn: &Connection, use_suggested: bool, reference_stage: Option<i64>) -> Res<RegionReport> {
+    use crate::regions::{evaluate_group, verdict_for, Fighter, HeroStage, StageInput};
     let heroes = load_heroes(conn)?;
     let active: Vec<&HeroData> = heroes.iter().filter(|h| h.view.unlocked).collect();
     if active.is_empty() {
@@ -1243,76 +1315,97 @@ pub fn region_report(conn: &Connection, use_suggested: bool) -> Res<RegionReport
     } else {
         HashMap::new()
     };
-    let mut fighters = Vec::with_capacity(active.len());
+    let slots = skill_slots(conn)?;
+    let mut fighters: Vec<(i64, Fighter)> = Vec::with_capacity(active.len());
     for h in &active {
         let picks = suggested.get(&h.view.hero_key).unwrap_or(&h.view.equipped);
-        let mods = build_mods(&hero_backdrop(conn, h)?, picks, &by_uid);
-        fighters.push((h.view.hero_key, Fighter::from_mods(&mods)));
+        fighters.push((h.view.hero_key, hero_fighter(conn, h, picks, &by_uid, slots)?));
     }
     let size = party_size(conn)?;
+    // Formação: heróis desbloqueados na ordem do jogo, até o número de vagas
+    let mut formation: Vec<usize> = (0..active.len()).filter(|i| active[*i].view.formation_pos.is_some()).collect();
+    formation.sort_by_key(|i| active[*i].view.formation_pos);
+    formation.truncate(size);
+    let stages = load_stages(conn)?;
+    let input = |s: &StageRow| -> (Vec<crate::regions::Enemy>, Option<crate::regions::Enemy>) { (s.monsters.clone(), s.boss.clone()) };
+    let worst = |h: &HeroStage| [h.wave_margin, h.boss_margin].into_iter().flatten().fold(f64::INFINITY, f64::min);
 
-    let mut st = conn
-        .prepare(
-            "SELECT key, act, no, level, difficulty, type, name_en, name_pt, waves, per_wave, monsters_json, boss_json
-             FROM g_stages ORDER BY level, key",
-        )
-        .map_err(e)?;
-    let rows = st
-        .query_map([], |r| {
-            Ok((
-                (r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?, r.get::<_, i64>(3)?),
-                (r.get::<_, String>(4)?, r.get::<_, String>(5)?, r.get::<_, String>(6)?, r.get::<_, String>(7)?),
-                (r.get::<_, i64>(8)?, r.get::<_, i64>(9)?, r.get::<_, String>(10)?, r.get::<_, Option<String>>(11)?),
-            ))
-        })
-        .map_err(e)?;
-    let mut stages = Vec::new();
-    for row in rows {
-        let ((key, act, no, level), (difficulty, kind, name_en, name_pt), (waves, per_wave, mons, boss)) = row.map_err(e)?;
-        let monsters: Vec<Enemy> = serde_json::from_str(&mons).unwrap_or_default();
-        let boss: Option<Enemy> = boss.and_then(|b| serde_json::from_str(&b).ok());
-        let input = StageInput { level: level as f64, waves: waves as f64, per_wave: per_wave as f64, monsters: &monsters, boss: boss.as_ref() };
-        let mut ranking: Vec<_> = fighters.iter().map(|(k, f)| evaluate(*k, f, &input)).collect();
-        let viable = |v: &str| v == "facil" || v == "ok";
-        let worst = |h: &crate::regions::HeroStage| [h.wave_margin, h.boss_margin].into_iter().flatten().fold(f64::INFINITY, f64::min);
+    // Calibração: a formação limpa o estágio de referência, então ele precisa dar margem ≥ 1
+    let mut calibration = 1.0;
+    if let (Some(rk), false) = (reference_stage, formation.is_empty()) {
+        if let Some(s) = stages.iter().find(|s| s.key == rk) {
+            let (m, b) = input(s);
+            let st = StageInput { level: s.level as f64, waves: s.waves as f64, per_wave: s.per_wave as f64, monsters: &m, boss: b.as_ref() };
+            let group: Vec<&Fighter> = formation.iter().map(|i| &fighters[*i].1).collect();
+            let w = worst(&evaluate_group(0, &group, &st, 1.0));
+            // pequena folga para o próprio estágio de referência contar como "aguenta"
+            if w.is_finite() && w > 0.0 && w < 1.05 {
+                calibration = 1.05 / w;
+            }
+        }
+    }
+
+    let combos = combinations(fighters.len(), size);
+    let viable = |v: &str| v == "facil" || v == "ok";
+    let mut out = Vec::with_capacity(stages.len());
+    for s in &stages {
+        let (m, b) = input(s);
+        let st = StageInput { level: s.level as f64, waves: s.waves as f64, per_wave: s.per_wave as f64, monsters: &m, boss: b.as_ref() };
+        let mut ranking: Vec<HeroStage> = fighters.iter().map(|(k, f)| evaluate_group(*k, &[f], &st, calibration)).collect();
         ranking.sort_by(|a, b| {
             viable(&b.verdict)
                 .cmp(&viable(&a.verdict))
                 .then_with(|| if viable(&a.verdict) { a.clear_secs.total_cmp(&b.clear_secs) } else { worst(b).total_cmp(&worst(a)) })
         });
-        let party: Vec<&crate::regions::HeroStage> = ranking.iter().filter(|h| viable(&h.verdict)).take(size).collect();
-        let party_clear_secs = (!party.is_empty()).then(|| 1.0 / party.iter().map(|h| 1.0 / h.clear_secs.max(1e-9)).sum::<f64>());
-        let mut elements: Vec<String> = monsters.iter().chain(boss.iter()).map(|m| m.element.clone()).collect();
+        let formation_eval = (!formation.is_empty()).then(|| {
+            let group: Vec<&Fighter> = formation.iter().map(|i| &fighters[*i].1).collect();
+            evaluate_group(0, &group, &st, calibration)
+        });
+        // Melhor grupo: entre todas as combinações do tamanho permitido, o mais rápido que aguenta
+        let mut best: Option<(Vec<usize>, HeroStage)> = None;
+        for c in &combos {
+            let group: Vec<&Fighter> = c.iter().map(|i| &fighters[*i].1).collect();
+            let ev = evaluate_group(0, &group, &st, calibration);
+            if !viable(&ev.verdict) {
+                continue;
+            }
+            if best.as_ref().map(|(_, b)| ev.clear_secs < b.clear_secs).unwrap_or(true) {
+                best = Some((c.clone(), ev));
+            }
+        }
+        let mut elements: Vec<String> = m.iter().chain(b.iter()).map(|x| x.element.clone()).collect();
         elements.sort();
         elements.dedup();
-        stages.push(StageEval {
-            key,
-            act,
-            no,
-            level,
-            difficulty,
-            kind,
-            name_en,
-            name_pt,
-            waves,
-            per_wave,
+        out.push(StageEval {
+            key: s.key,
+            act: s.act,
+            no: s.no,
+            level: s.level,
+            difficulty: s.difficulty.clone(),
+            kind: s.kind.clone(),
+            name_en: s.name_en.clone(),
+            name_pt: s.name_pt.clone(),
+            waves: s.waves,
+            per_wave: s.per_wave,
             elements,
-            boss_name_pt: boss.as_ref().map(|b| if b.name_pt.is_empty() { b.name_en.clone() } else { b.name_pt.clone() }),
-            party: party.iter().map(|h| h.hero_key).collect(),
-            party_clear_secs,
+            boss_name_pt: b.as_ref().map(|x| if x.name_pt.is_empty() { x.name_en.clone() } else { x.name_pt.clone() }),
+            formation: formation_eval,
+            party: best.as_ref().map(|(c, _)| c.iter().map(|i| fighters[*i].0).collect()).unwrap_or_default(),
+            party_clear_secs: best.map(|(_, ev)| ev.clear_secs),
             ranking,
         });
     }
-    let heroes = fighters
+    let heroes_out = fighters
         .iter()
         .map(|(k, f)| {
-            let best = stages
+            let best = out
                 .iter()
-                .filter(|s| s.ranking.iter().any(|h| h.hero_key == *k && (h.verdict == "facil" || h.verdict == "ok")))
+                .filter(|s| s.ranking.iter().any(|h| h.hero_key == *k && viable(&h.verdict)))
                 .max_by_key(|s| (s.level, s.key));
             HeroRegionSummary {
                 hero_key: *k,
                 dps: f.dps,
+                aoe_dps: f.aoe_dps,
                 max_hp: f.hp,
                 best_stage: best.map(|s| s.key),
                 best_stage_name_pt: best.map(|s| if s.name_pt.is_empty() { s.name_en.clone() } else { s.name_pt.clone() }),
@@ -1321,7 +1414,22 @@ pub fn region_report(conn: &Connection, use_suggested: bool) -> Res<RegionReport
             }
         })
         .collect();
-    Ok(RegionReport { use_suggested, party_size: size, heroes, stages })
+    let formation_best_stage = out
+        .iter()
+        .filter(|s| s.formation.as_ref().map(|f| viable(&f.verdict)).unwrap_or(false))
+        .max_by_key(|s| (s.level, s.key))
+        .map(|s| s.key);
+    let _ = verdict_for;
+    Ok(RegionReport {
+        use_suggested,
+        party_size: size,
+        formation: formation.iter().map(|i| fighters[*i].0).collect(),
+        formation_best_stage,
+        reference_stage,
+        calibration,
+        heroes: heroes_out,
+        stages: out,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1370,23 +1478,8 @@ fn skill_slots(conn: &Connection) -> Res<usize> {
     Ok(2 + extra.max(0) as usize)
 }
 
-pub fn skill_plan(conn: &Connection, hero_key: i64, budget: Option<i64>, slots: Option<usize>, use_suggested: bool) -> Res<SkillPlan> {
-    use crate::skills::{NodeKind, Planner, SkillDef, TreeNode};
-    let heroes = load_heroes(conn)?;
-    let hero = heroes.iter().find(|h| h.view.hero_key == hero_key).ok_or("Herói não encontrado")?;
-    let items = load_items(conn)?;
-    let by_uid: HashMap<&str, &ItemData> = items.iter().map(|i| (i.view.uid.as_str(), i)).collect();
-    let picks: Vec<Option<String>> = if use_suggested {
-        auto_configure(conn, 50.0, false)
-            .ok()
-            .and_then(|a| a.heroes.into_iter().find(|h| h.hero_key == hero_key))
-            .map(|h| h.suggested.picks.into_iter().map(|p| p.uid).collect())
-            .unwrap_or_else(|| hero.view.equipped.clone())
-    } else {
-        hero.view.equipped.clone()
-    };
-    let fixed = build_mods(&hero_backdrop_opt(conn, hero, false)?, &picks, &by_uid);
-
+fn load_tree(conn: &Connection, hero_key: i64) -> Res<Vec<crate::skills::TreeNode>> {
+    use crate::skills::{NodeKind, SkillDef, TreeNode};
     let tree: Vec<serde_json::Value> = {
         let json: String = conn
             .query_row("SELECT tree_json FROM g_heroes WHERE hero_key = ?1", [hero_key], |r| r.get(0))
@@ -1428,12 +1521,58 @@ pub fn skill_plan(conn: &Connection, hero_key: i64, budget: Option<i64>, slots: 
         nodes.push(TreeNode { key, group_req, max_level, kind });
     }
 
-    let current_levels: HashMap<i64, i64> = {
-        let mut st = conn.prepare("SELECT key, level FROM acc_attributes").map_err(e)?;
-        let rows = st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))).map_err(e)?;
-        let keys: HashSet<i64> = nodes.iter().map(|n| n.key).collect();
-        rows.filter_map(Result::ok).filter(|(k, l)| keys.contains(k) && *l > 0).collect()
+    Ok(nodes)
+}
+
+fn current_skill_levels(conn: &Connection, nodes: &[crate::skills::TreeNode]) -> Res<HashMap<i64, i64>> {
+    let mut st = conn.prepare("SELECT key, level FROM acc_attributes").map_err(e)?;
+    let rows = st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))).map_err(e)?;
+    let keys: HashSet<i64> = nodes.iter().map(|n| n.key).collect();
+    Ok(rows.filter_map(Result::ok).filter(|(k, l)| keys.contains(k) && *l > 0).collect())
+}
+
+/// Combatente com o DPS que o herói tem hoje, contando as habilidades ativas
+/// nos níveis do save (as melhores que cabem nas vagas).
+fn hero_fighter(
+    conn: &Connection,
+    hero: &HeroData,
+    picks: &[Option<String>],
+    by_uid: &HashMap<&str, &ItemData>,
+    slots: usize,
+) -> Res<crate::regions::Fighter> {
+    let full = build_mods(&hero_backdrop(conn, hero)?, picks, by_uid);
+    let mut f = crate::regions::Fighter::from_mods(&full);
+    let nodes = load_tree(conn, hero.view.hero_key)?;
+    if !nodes.is_empty() {
+        let fixed = build_mods(&hero_backdrop_opt(conn, hero, false)?, picks, by_uid);
+        let levels = current_skill_levels(conn, &nodes)?;
+        let planner = crate::skills::Planner { fixed: &fixed, nodes: &nodes, slots, dps_weight: 1.0, stage_level: 50.0 };
+        let ev = planner.evaluate(&levels);
+        f.dps = ev.dps.max(f.dps);
+        f.aoe_dps = ev.aoe_dps;
+    }
+    Ok(f)
+}
+
+pub fn skill_plan(conn: &Connection, hero_key: i64, budget: Option<i64>, slots: Option<usize>, use_suggested: bool) -> Res<SkillPlan> {
+    use crate::skills::{NodeKind, Planner};
+    let heroes = load_heroes(conn)?;
+    let hero = heroes.iter().find(|h| h.view.hero_key == hero_key).ok_or("Herói não encontrado")?;
+    let items = load_items(conn)?;
+    let by_uid: HashMap<&str, &ItemData> = items.iter().map(|i| (i.view.uid.as_str(), i)).collect();
+    let picks: Vec<Option<String>> = if use_suggested {
+        auto_configure(conn, 50.0, false)
+            .ok()
+            .and_then(|a| a.heroes.into_iter().find(|h| h.hero_key == hero_key))
+            .map(|h| h.suggested.picks.into_iter().map(|p| p.uid).collect())
+            .unwrap_or_else(|| hero.view.equipped.clone())
+    } else {
+        hero.view.equipped.clone()
     };
+    let fixed = build_mods(&hero_backdrop_opt(conn, hero, false)?, &picks, &by_uid);
+
+    let nodes = load_tree(conn, hero_key)?;
+    let current_levels = current_skill_levels(conn, &nodes)?;
     let current_points: i64 = current_levels.values().sum();
     let budget = budget.filter(|b| *b > 0).unwrap_or(current_points).min(nodes.iter().map(|n| n.max_level).sum());
     let slots = slots.filter(|s| *s > 0).unwrap_or(skill_slots(conn)?);
@@ -1605,7 +1744,7 @@ mod tests {
         assert_eq!(rep.items[0].item_key, key);
         assert!(rep.items[0].steam_url.contains("appid=3678970"));
 
-        let reg = region_report(&conn, true).unwrap();
+        let reg = region_report(&conn, true, None).unwrap();
         assert_eq!(reg.stages.len(), 120);
         assert_eq!(reg.party_size, 2);
         assert!(reg.stages[0].ranking[0].verdict == "facil", "o estágio 1 deve ser fácil");
@@ -1734,7 +1873,7 @@ mod demo_dump {
             runes: vec![(408, 3)],
             inventory: vec![],
             trading: vec![],
-            formation: vec![101],
+            formation: vec![101, 201, 301],
         };
         import_parsed(&mut conn, &save, "SaveFile_Live.es3").unwrap();
         let w = |name: &str, v: serde_json::Value| std::fs::write(format!("{dir}/{name}.json"), v.to_string()).unwrap();
@@ -1762,8 +1901,9 @@ mod demo_dump {
             store_prices(&mut conn, 7, &prices).unwrap();
         }
         w("market", serde_json::to_value(market_report(&conn).unwrap()).unwrap());
-        w("regions", serde_json::to_value(region_report(&conn, true).unwrap()).unwrap());
-        w("regions_current", serde_json::to_value(region_report(&conn, false).unwrap()).unwrap());
+        w("regions", serde_json::to_value(region_report(&conn, true, None).unwrap()).unwrap());
+        w("regions_current", serde_json::to_value(region_report(&conn, false, None).unwrap()).unwrap());
+        w("regions_cal", serde_json::to_value(region_report(&conn, false, Some(4203)).unwrap()).unwrap());
         for hk in [101, 201, 301] {
             w(&format!("skills_{hk}"), serde_json::to_value(skill_plan(&conn, hk, Some(60), None, true).unwrap()).unwrap());
         }

@@ -30,7 +30,10 @@ pub struct Enemy {
 
 #[derive(Debug, Clone)]
 pub struct Fighter {
+    /// DPS contra um alvo (com habilidades ativas, se informadas)
     pub dps: f64,
+    /// DPS extra por alvo adicional (habilidades em área)
+    pub aoe_dps: f64,
     pub hp: f64,
     armor: f64,
     dr: f64,
@@ -58,6 +61,7 @@ impl Fighter {
         let all_res = v("AllElementalResistance");
         Fighter {
             dps: stats::dps_of(&set, &acc),
+            aoe_dps: 0.0,
             hp: v("MaxHp"),
             armor: v("Armor"),
             dr: (v("DamageReduction") / 100.0).clamp(0.0, 0.9),
@@ -125,37 +129,62 @@ pub struct StageInput<'a> {
     pub boss: Option<&'a Enemy>,
 }
 
-fn margin(f: &Fighter, fight_secs: f64, kills: f64, damage: f64) -> f64 {
-    let heal = f.regen * fight_secs + f.leech * f.dps * fight_secs + f.hp_per_kill * kills;
-    if damage <= 0.0 {
-        return 99.0;
-    }
-    ((f.hp + heal) / damage).min(99.0)
-}
+/// Avalia um grupo (1 ou mais heróis) num estágio. O grupo soma o DPS e a
+/// vida, e o dano dos monstros é dividido entre os membros. `scale`
+/// multiplica a margem de sobrevivência (calibração pelo progresso real).
+pub fn evaluate_group(hero_key: i64, group: &[&Fighter], st: &StageInput, scale: f64) -> HeroStage {
+    let n_heroes = group.len().max(1) as f64;
+    let targets = st.per_wave.clamp(1.0, crate::skills::AOE_TARGETS);
+    let dps_single: f64 = group.iter().map(|f| f.dps).sum::<f64>().max(1e-9);
+    let dps_wave: f64 = group.iter().map(|f| f.dps + f.aoe_dps * (targets - 1.0)).sum::<f64>().max(1e-9);
+    let hp: f64 = group.iter().map(|f| f.hp).sum();
+    let heal_rate = |secs: f64, kills: f64| -> f64 {
+        group
+            .iter()
+            .map(|f| f.regen * secs + f.leech * f.dps * secs + f.hp_per_kill * kills / n_heroes)
+            .sum()
+    };
+    // dano recebido por segundo de um monstro: média entre os membros do grupo
+    let incoming = |m: &Enemy| group.iter().map(|f| f.incoming_dps(m, st.level)).sum::<f64>() / n_heroes;
+    let margin = |secs: f64, kills: f64, damage: f64| -> f64 {
+        if damage <= 0.0 {
+            return 99.0;
+        }
+        (((hp + heal_rate(secs, kills)) / damage) * scale).min(99.0)
+    };
 
-pub fn evaluate(hero_key: i64, f: &Fighter, st: &StageInput) -> HeroStage {
-    let dps = f.dps.max(1e-9);
     let mut clear = 0.0;
     let mut wave_margin = None;
     let total_pct: f64 = st.monsters.iter().map(|m| m.spawn_pct.max(0.0)).sum();
     if !st.monsters.is_empty() && st.per_wave > 0.0 && st.waves > 0.0 {
         let w = |m: &Enemy| if total_pct > 0.0 { m.spawn_pct.max(0.0) / total_pct } else { 1.0 / st.monsters.len() as f64 };
         let hp_avg: f64 = st.monsters.iter().map(|m| w(m) * m.hp).sum();
-        let in_avg: f64 = st.monsters.iter().map(|m| w(m) * f.incoming_dps(m, st.level)).sum();
-        let ttk = hp_avg / dps;
+        let in_avg: f64 = st.monsters.iter().map(|m| w(m) * incoming(m)).sum();
         let n = st.per_wave;
-        let wave_secs = ttk * n;
+        let wave_secs = hp_avg * n / dps_wave;
+        let ttk = wave_secs / n;
         let damage = in_avg * ttk * n * (n + 1.0) / 2.0;
-        wave_margin = Some(margin(f, wave_secs, n, damage));
+        wave_margin = Some(margin(wave_secs, n, damage));
         clear += wave_secs * st.waves;
     }
     let boss_margin = st.boss.map(|b| {
-        let ttk = b.hp / dps;
+        let ttk = b.hp / dps_single;
         clear += ttk;
-        margin(f, ttk, 1.0, f.incoming_dps(b, st.level) * ttk)
+        margin(ttk, 1.0, incoming(b) * ttk)
     });
     let worst = [wave_margin, boss_margin].into_iter().flatten().fold(f64::INFINITY, f64::min);
-    let verdict = if worst >= 3.0 {
+    HeroStage {
+        hero_key,
+        dps: dps_single,
+        clear_secs: clear,
+        wave_margin,
+        boss_margin,
+        verdict: verdict_for(worst).into(),
+    }
+}
+
+pub fn verdict_for(worst: f64) -> &'static str {
+    if worst >= 3.0 {
         "facil"
     } else if worst >= 1.0 {
         "ok"
@@ -163,8 +192,11 @@ pub fn evaluate(hero_key: i64, f: &Fighter, st: &StageInput) -> HeroStage {
         "arriscado"
     } else {
         "impossivel"
-    };
-    HeroStage { hero_key, dps: f.dps, clear_secs: clear, wave_margin, boss_margin, verdict: verdict.into() }
+    }
+}
+
+pub fn evaluate(hero_key: i64, f: &Fighter, st: &StageInput) -> HeroStage {
+    evaluate_group(hero_key, &[f], st, 1.0)
 }
 
 #[cfg(test)]
@@ -201,6 +233,18 @@ mod tests {
         assert!(strong.wave_margin.unwrap() > weak.wave_margin.unwrap());
         assert_eq!(weak.verdict, "impossivel");
         assert_eq!(strong.verdict, "facil");
+    }
+
+    #[test]
+    fn group_is_stronger_than_each_member() {
+        let mons = [enemy(3000.0, 120.0, "Physical")];
+        let st = StageInput { level: 60.0, waves: 20.0, per_wave: 10.0, monsters: &mons, boss: None };
+        let a = fighter(300.0, 1500.0, 400.0);
+        let b = fighter(300.0, 1500.0, 400.0);
+        let solo = evaluate(1, &a, &st);
+        let duo = evaluate_group(0, &[&a, &b], &st, 1.0);
+        assert!(duo.wave_margin.unwrap() > solo.wave_margin.unwrap() * 3.0);
+        assert!(duo.clear_secs < solo.clear_secs);
     }
 
     #[test]

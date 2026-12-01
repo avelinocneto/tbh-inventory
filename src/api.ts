@@ -217,6 +217,7 @@ export interface StageEval {
   perWave: number;
   elements: string[];
   bossNamePt: string | null;
+  formation: HeroStage | null;
   ranking: HeroStage[];
   party: number[];
   partyClearSecs: number | null;
@@ -225,6 +226,7 @@ export interface StageEval {
 export interface HeroRegionSummary {
   heroKey: number;
   dps: number;
+  aoeDps: number;
   maxHp: number;
   bestStage: number | null;
   bestStageNamePt: string | null;
@@ -235,6 +237,10 @@ export interface HeroRegionSummary {
 export interface RegionReport {
   useSuggested: boolean;
   partySize: number;
+  formation: number[];
+  formationBestStage: number | null;
+  referenceStage: number | null;
+  calibration: number;
   heroes: HeroRegionSummary[];
   stages: StageEval[];
 }
@@ -273,6 +279,15 @@ export interface SkillPlan {
   deltaPct: number;
 }
 
+export interface UpdateInfo {
+  current: string;
+  latest: string;
+  available: boolean;
+  releaseUrl: string;
+  installerUrl: string | null;
+  notes: string;
+}
+
 export const api = {
   status: () => invoke<AppStatus>("app_status"),
   importSave: (path: string | null, password: string | null) =>
@@ -300,7 +315,9 @@ export const api = {
   marketReport: () => invoke<MarketReport>("market_report"),
   skillPlan: (heroKey: number, budget: number | null, slots: number | null, useSuggested: boolean) =>
     invoke<SkillPlan>("skill_plan", { heroKey, budget, slots, useSuggested }),
-  regionReport: (useSuggested: boolean) => invoke<RegionReport>("region_report", { useSuggested }),
+  checkUpdate: () => invoke<UpdateInfo>("check_update"),
+  regionReport: (useSuggested: boolean, referenceStage: number | null) =>
+    invoke<RegionReport>("region_report", { useSuggested, referenceStage }),
 };
 
 export function errMsg(e: unknown): string {

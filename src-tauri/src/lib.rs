@@ -7,6 +7,7 @@ mod save;
 mod service;
 mod skills;
 mod stats;
+mod updates;
 
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -116,8 +117,8 @@ fn market_report(state: State<'_, AppState>) -> Res<MarketReport> {
 }
 
 #[tauri::command]
-async fn region_report(state: State<'_, AppState>, use_suggested: bool) -> Res<RegionReport> {
-    service::region_report(&*state.conn()?, use_suggested)
+async fn region_report(state: State<'_, AppState>, use_suggested: bool, reference_stage: Option<i64>) -> Res<RegionReport> {
+    service::region_report(&*state.conn()?, use_suggested, reference_stage)
 }
 
 #[tauri::command]
@@ -129,6 +130,11 @@ async fn skill_plan(
     use_suggested: bool,
 ) -> Res<SkillPlan> {
     service::skill_plan(&*state.conn()?, hero_key, budget, slots, use_suggested)
+}
+
+#[tauri::command]
+async fn check_update() -> Res<updates::UpdateInfo> {
+    updates::check(env!("CARGO_PKG_VERSION")).await
 }
 
 #[tauri::command]
@@ -168,6 +174,7 @@ pub fn run() {
             market_report,
             region_report,
             skill_plan,
+            check_update,
         ])
         .run(tauri::generate_context!())
         .expect("erro ao iniciar o aplicativo");

@@ -39,7 +39,15 @@ function fmtTime(s: number | null | undefined): string {
 }
 
 export default function Regions({ heroes, hasItems, notify }: Props) {
-  const [suggested, setSuggested] = useState(true);
+  const [suggested, setSuggested] = useState(false);
+  const [refStage, setRefStage] = useState<number | null>(() => {
+    try {
+      const v = localStorage.getItem("tbh.refStage");
+      return v ? Number(v) : null;
+    } catch {
+      return null;
+    }
+  });
   const [rep, setRep] = useState<RegionReport | null>(null);
   const [diff, setDiff] = useState("NORMAL");
   const [busy, setBusy] = useState(false);
@@ -48,10 +56,11 @@ export default function Regions({ heroes, hasItems, notify }: Props) {
   async function load(useSuggested: boolean) {
     setBusy(true);
     try {
-      const r = await api.regionReport(useSuggested);
+      const r = await api.regionReport(useSuggested, refStage);
       setRep(r);
       // abre na dificuldade mais alta que alguém ainda aguenta
-      const top = [...r.stages].reverse().find((s) => s.party.length > 0);
+      const top =
+        r.stages.find((s) => s.key === r.formationBestStage) ?? [...r.stages].reverse().find((s) => s.party.length > 0);
       if (top) setDiff(top.difficulty);
     } catch (e) {
       notify(errMsg(e), "err");
@@ -63,7 +72,18 @@ export default function Regions({ heroes, hasItems, notify }: Props) {
   useEffect(() => {
     if (hasItems) load(suggested);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [suggested, hasItems]);
+  }, [suggested, hasItems, refStage]);
+
+  function chooseRef(v: string) {
+    const n = v ? Number(v) : null;
+    setRefStage(n);
+    try {
+      if (n) localStorage.setItem("tbh.refStage", String(n));
+      else localStorage.removeItem("tbh.refStage");
+    } catch {
+      /* armazenamento indisponível */
+    }
+  }
 
   if (!hasItems) return <div className="page empty">Importe seu save na aba Início primeiro.</div>;
 
@@ -76,12 +96,23 @@ export default function Regions({ heroes, hasItems, notify }: Props) {
         <div>
           <h2>Melhores heróis por região</h2>
           <p className="muted small">
-            Para cada estágio, estima quanto tempo cada herói leva para limpar as ondas e o chefe, e se aguenta o dano
-            dos monstros daquela região, com armadura contra o nível do estágio e resistência ao elemento do monstro.
-            O grupo sugerido usa até {rep?.partySize ?? 2} heróis (o número de vagas que as suas runas liberam).
+            Estima se a sua formação aguenta cada estágio, lutando junta: soma o dano (com habilidades ativas e área) e
+            divide o dano recebido, com armadura contra o nível do estágio e resistência ao elemento dos monstros. Para
+            ficar realista, informe o estágio mais difícil que você já limpa: o modelo se calibra por ele.
           </p>
         </div>
         <div className="auto-controls">
+          <label>
+            Estágio mais difícil que você já limpa
+            <select value={refStage ?? ""} onChange={(e) => chooseRef(e.target.value)}>
+              <option value="">— não calibrar —</option>
+              {(rep?.stages ?? []).map((s) => (
+                <option key={s.key} value={s.key}>
+                  {DIFF_LABEL[s.difficulty]} {s.act}-{s.kind === "ACTBOSS" ? "chefe" : s.no} · {s.namePt || s.nameEn} (nv {s.level})
+                </option>
+              ))}
+            </select>
+          </label>
           <div className="seg">
             <button className={suggested ? "active" : ""} onClick={() => setSuggested(true)}>
               Builds sugeridas
@@ -115,6 +146,24 @@ export default function Regions({ heroes, hasItems, notify }: Props) {
       )}
 
       {rep && (
+        <div className="card formation-card">
+          <span className="muted small">Sua formação ({rep.formation.map((k) => heroName(heroByKey.get(k))).join(" + ") || "não encontrada no save"}) aguenta até</span>
+          <b>
+            {(() => {
+              const s = rep.stages.find((x) => x.key === rep.formationBestStage);
+              return s ? `${DIFF_LABEL[s.difficulty]} ${s.act}-${s.kind === "ACTBOSS" ? "chefe" : s.no} · ${s.namePt || s.nameEn} (nv ${s.level})` : "—";
+            })()}
+          </b>
+          <span className="muted small">
+            {rep.referenceStage
+              ? rep.calibration > 1.001
+                ? `Calibrado pelo seu progresso (margens × ${rep.calibration.toFixed(1)}).`
+                : "O modelo já concorda com o seu progresso, sem ajuste."
+              : "Sem calibração: escolha acima o estágio mais difícil que você já limpa."}
+          </span>
+        </div>
+      )}
+      {rep && (
         <p className="muted small">
           Sua formação hoje:{" "}
           <b>
@@ -142,10 +191,13 @@ export default function Regions({ heroes, hasItems, notify }: Props) {
             <th>Nv</th>
             <th>Região</th>
             <th>Monstros</th>
-            <th>Grupo sugerido</th>
-            <th>Tempo do grupo</th>
+            <th>Sua formação</th>
+            <th>Melhor grupo</th>
             {order.map((k) => (
-              <th key={k}>{heroName(heroByKey.get(k))}</th>
+              <th key={k}>
+                {heroName(heroByKey.get(k))}
+                <div className="muted small">sozinho</div>
+              </th>
             ))}
           </tr>
         </thead>
@@ -173,18 +225,30 @@ export default function Regions({ heroes, hasItems, notify }: Props) {
                 )}
               </td>
               <td>
+                {s.formation ? (
+                  <>
+                    <span className={`verdict ${VERDICT[s.formation.verdict].cls}`}>{VERDICT[s.formation.verdict].label}</span>
+                    <div className="muted small">{fmtTime(s.formation.clearSecs)}</div>
+                  </>
+                ) : (
+                  <span className="muted">—</span>
+                )}
+              </td>
+              <td>
                 {s.party.length ? (
-                  s.party.map((k, i) => (
-                    <span key={k}>
-                      {i > 0 && " + "}
-                      <b>{heroName(heroByKey.get(k))}</b>
-                    </span>
-                  ))
+                  <>
+                    {s.party.map((k, i) => (
+                      <span key={k}>
+                        {i > 0 && " + "}
+                        <b>{heroName(heroByKey.get(k))}</b>
+                      </span>
+                    ))}
+                    <div className="muted small">{fmtTime(s.partyClearSecs)}</div>
+                  </>
                 ) : (
                   <span className="neg">ninguém aguenta</span>
                 )}
               </td>
-              <td>{fmtTime(s.partyClearSecs)}</td>
               {order.map((k) => {
                 const h = s.ranking.find((r) => r.heroKey === k);
                 if (!h) return <td key={k}></td>;
@@ -204,9 +268,9 @@ export default function Regions({ heroes, hasItems, notify }: Props) {
       </table>
 
       <p className="muted small">
-        Estimativa de combate alvo único: não considera habilidades ativas, dano em área (que favorece Sorcerer e
-        Slayer em ondas grandes), mods únicos nem o tanque puxando os ataques no grupo. Use para comparar heróis entre
-        si e ver até onde cada um vai, não como tempo exato.
+        Estimativa: o dano das habilidades ativas usa os níveis do seu save; habilidades em área contam como atingindo
+        até 3 monstros. Não simula o tanque puxando os ataques, os mods únicos nem efeitos como congelamento. Por isso a
+        calibração pelo seu progresso real é recomendada. Os tempos são aproximados.
       </p>
     </div>
   );

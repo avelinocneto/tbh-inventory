@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
-import { api, errMsg, type AppStatus, type Goal, type HeroView, type ItemView } from "./api";
+import { openUrl } from "@tauri-apps/plugin-opener";
+import { api, errMsg, type AppStatus, type Goal, type HeroView, type ItemView, type UpdateInfo } from "./api";
 import { DEFAULT_GOAL } from "./components";
 import Home from "./pages/Home";
 import Inventory from "./pages/Inventory";
@@ -33,6 +34,27 @@ export default function App() {
   const [goal, setGoal] = useState<Goal>(DEFAULT_GOAL);
   const [heroKey, setHeroKey] = useState<number | null>(null);
   const [toast, setToast] = useState<{ msg: string; kind: "ok" | "err" } | null>(null);
+  const [update, setUpdate] = useState<UpdateInfo | null>(null);
+  const [updateHidden, setUpdateHidden] = useState(false);
+
+  const checkUpdate = useCallback(
+    async (manual = false) => {
+      try {
+        const u = await api.checkUpdate();
+        setUpdate(u);
+        setUpdateHidden(false);
+        if (manual) notify(u.available ? `Nova versão ${u.latest} disponível.` : `Você já está na versão mais recente (v${u.current}).`);
+      } catch (e) {
+        if (manual) notify(`Não foi possível verificar: ${errMsg(e)}`, "err");
+      }
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [],
+  );
+
+  useEffect(() => {
+    checkUpdate(false);
+  }, [checkUpdate]);
 
   const notify = useCallback((msg: string, kind: "ok" | "err" = "ok") => {
     setToast({ msg, kind });
@@ -69,8 +91,31 @@ export default function App() {
         </nav>
         <div className="status muted small">
           {status?.lastImport ? `Save: ${status.lastImport.importedAt}` : "Sem save importado"}
+          <div>
+            {update ? `v${update.current}` : ""}{" "}
+            <button className="link small" onClick={() => checkUpdate(true)}>
+              verificar atualização
+            </button>
+          </div>
         </div>
       </header>
+      {update?.available && !updateHidden && (
+        <div className="update-bar">
+          <span>
+            <b>Nova versão {update.latest} disponível</b> <span className="muted">(você está na v{update.current})</span>
+          </span>
+          <span className="spacer" />
+          {update.installerUrl && (
+            <button className="primary" onClick={() => openUrl(update.installerUrl!).catch((e) => notify(errMsg(e), "err"))}>
+              Baixar e instalar
+            </button>
+          )}
+          <button onClick={() => openUrl(update.releaseUrl).catch((e) => notify(errMsg(e), "err"))}>Ver novidades</button>
+          <button className="link" onClick={() => setUpdateHidden(true)} title="Esconder até a próxima abertura">
+            ✕
+          </button>
+        </div>
+      )}
       <main>
         {tab === "home" && <Home status={status} heroes={heroes} onImported={reload} notify={notify} />}
         {tab === "inventory" && <Inventory items={items} heroes={heroes} onChanged={reload} notify={notify} />}

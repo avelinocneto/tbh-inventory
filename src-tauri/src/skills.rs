@@ -19,6 +19,8 @@ use std::collections::HashMap;
 use crate::stats::{self, stat_index, Mod, ModKind, StatSet};
 
 const FIGHT_SECS: f64 = 30.0;
+/// Alvos médios atingidos por uma habilidade em área numa onda cheia (suposição)
+pub const AOE_TARGETS: f64 = 3.0;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SkillDef {
@@ -196,8 +198,9 @@ fn damage_bonus(c: &Combat, s: &SkillDef) -> f64 {
     (1.0 + elem) * (1.0 + delivery)
 }
 
-/// DPS efetivo e EHP efetivo com um conjunto de ativas equipadas (nível > 0).
-fn effective(c: &Combat, actives: &[(&SkillDef, i64)]) -> (f64, f64) {
+/// (DPS contra um alvo, DPS extra por alvo adicional das habilidades em área, EHP)
+/// com um conjunto de ativas equipadas (nível > 0).
+fn effective_full(c: &Combat, actives: &[(&SkillDef, i64)]) -> (f64, f64, f64) {
     let cf = |cc: f64| 1.0 + cc * (c.cd - 1.0);
     let interval_cd = |s: &SkillDef| (s.activation_value.max(0.5)) * (1.0 - c.cdr);
     let (mut ad_mult, mut as_mult, mut extra, mut crit_mult) = (1.0, 1.0, 0.0, 0.0);
@@ -225,25 +228,34 @@ fn effective(c: &Combat, actives: &[(&SkillDef, i64)]) -> (f64, f64) {
     let cc = (c.cc * (1.0 + crit_mult)).max(0.0);
     let base = c.stat_dps / cf(c.cc).max(1e-9) * cf(cc) * ad_mult * as_mult * (1.0 + extra);
     let mut skill_dps = 0.0;
+    let mut aoe_dps = 0.0;
     for (s, lvl) in actives {
         let hit_dmg = c.ad * ad_mult * cf(cc) * damage_bonus(c, s);
-        match s.effect(*lvl) {
+        let dps = match s.effect(*lvl) {
             Effect::Hit { mult, hits } => {
                 let interval = if s.activation == "BASEATTACK_COUNT" {
                     s.activation_value.max(1.0) / (c.aspd * as_mult).max(0.01)
                 } else {
                     interval_cd(s)
                 };
-                skill_dps += hit_dmg * mult * hits / interval.max(0.1);
+                hit_dmg * mult * hits / interval.max(0.1)
             }
-            Effect::Dot { mult_per_sec, secs } => {
-                skill_dps += hit_dmg * mult_per_sec * secs / interval_cd(s).max(secs).max(0.1);
-            }
-            _ => {}
+            Effect::Dot { mult_per_sec, secs } => hit_dmg * mult_per_sec * secs / interval_cd(s).max(secs).max(0.1),
+            _ => 0.0,
+        };
+        skill_dps += dps;
+        if s.delivery.to_ascii_uppercase().contains("AOE") {
+            aoe_dps += dps;
         }
     }
     let ehp = if c.hp > 0.0 { c.ehp * (1.0 + heal / c.hp) } else { c.ehp };
-    (base + skill_dps, ehp)
+    (base + skill_dps, aoe_dps, ehp)
+}
+
+#[cfg(test)]
+fn effective(c: &Combat, actives: &[(&SkillDef, i64)]) -> (f64, f64) {
+    let (d, aoe, e) = effective_full(c, actives);
+    (d + aoe * (AOE_TARGETS - 1.0), e)
 }
 
 pub struct Planner<'a> {
@@ -259,7 +271,10 @@ pub struct Planner<'a> {
 #[serde(rename_all = "camelCase")]
 pub struct Evaluation {
     pub score: f64,
+    /// DPS contra um alvo (ataques + habilidades + buffs)
     pub dps: f64,
+    /// DPS extra por alvo adicional, vindo das habilidades em área
+    pub aoe_dps: f64,
     pub ehp: f64,
     /// Ativas que entram nas vagas (melhor combinação)
     pub equipped: Vec<i64>,
@@ -298,8 +313,8 @@ impl Planner<'_> {
         // Melhor subconjunto de ativas que cabe nas vagas
         let k = self.slots.min(actives.len());
         let mut best = {
-            let (d, e) = effective(&c, &[]);
-            Evaluation { score: score_of(d, e), dps: d, ehp: e, equipped: vec![] }
+            let (d, a, e) = effective_full(&c, &[]);
+            Evaluation { score: score_of(d + a * (AOE_TARGETS - 1.0), e), dps: d, aoe_dps: a, ehp: e, equipped: vec![] }
         };
         let n = actives.len();
         for mask in 1u32..(1u32 << n) {
@@ -308,12 +323,13 @@ impl Planner<'_> {
             }
             let chosen: Vec<(&SkillDef, i64)> =
                 (0..n).filter(|i| mask & (1 << i) != 0).map(|i| (actives[i].0, actives[i].1)).collect();
-            let (d, e) = effective(&c, &chosen);
-            let s = score_of(d, e);
+            let (d, a, e) = effective_full(&c, &chosen);
+            let s = score_of(d + a * (AOE_TARGETS - 1.0), e);
             if s > best.score {
                 best = Evaluation {
                     score: s,
                     dps: d,
+                    aoe_dps: a,
                     ehp: e,
                     equipped: (0..n).filter(|i| mask & (1 << i) != 0).map(|i| actives[i].2).collect(),
                 };
